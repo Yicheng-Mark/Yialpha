@@ -22,6 +22,7 @@ import math
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from contextlib import nullcontext
@@ -94,7 +95,10 @@ def _pid_exists(pid: int) -> bool | None:
     """Whether a process with this PID runs; ``None`` when it cannot be told."""
     if pid <= 0:
         return False
-    if os.name == "nt":
+    # sys.platform rather than os.name (they agree everywhere): mypy narrows
+    # only the former, and ctypes.WinDLL / ctypes.get_last_error exist on
+    # Windows alone — the CI type-check runs on Linux.
+    if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
 
