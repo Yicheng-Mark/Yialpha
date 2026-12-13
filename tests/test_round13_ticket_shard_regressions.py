@@ -435,7 +435,7 @@ class _FakeGraph:
     def __init__(self, debug=False, config=None):
         pass
 
-    def propagate(self, ticker, date, portfolio_state=None):
+    def propagate(self, ticker, date, asset_type="stock", portfolio_state=None):
         return {"final_trade_decision": "ok"}, "Buy"
 
 

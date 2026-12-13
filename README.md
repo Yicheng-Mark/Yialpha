@@ -112,7 +112,7 @@ complete_report.md           ← consolidated; "⚠ DEGRADED RUN" banner on top 
    ← machine-readable full state (evidence, data_quality, price_at_decision, per-node telemetry); Web history reads this file
 ```
 
-> **Data quality ships with the report — and a data vacuum fails the run.** Data vendors record degradation sentinels (`no_data` / `core_error` / `optional_unavailable` / `stale_cache`) into a `data_quality` block on every run; a run that lost core data is flagged `DEGRADED` in both the report banner and the Web UI. A run whose core data calls **all** failed (a "data vacuum" HOLD) is rejected by default before the trader node (`data_vacuum_policy=reject`, typed `DataVacuumError`; set `warn` or `run_robust --allow-degraded` to keep degraded reports). Core categories fall back through a vendor chain (`yfinance → alpha_vantage` → `sec_edgar` for fundamentals) so a single-vendor outage degrades instead of vacuuming. Exact prices and indicator values cited by the Market Analyst must come from the verified market-data snapshot, so every numeric claim has a checkable source.
+> **Data quality ships with the report — and a data vacuum fails the run.** Data vendors record degradation sentinels (`no_data` / `core_error` / `optional_unavailable` / `stale_cache`) into a `data_quality` block on every run, plus `source_limit` when a vendor answered but its feed cannot look back as far as the requested window (Yahoo's news covers only the most recent day or two) — listed and disclosed, never counted as a lost core category; a run that lost core data is flagged `DEGRADED` in both the report banner and the Web UI. A run whose core data calls **all** failed (a "data vacuum" HOLD) is rejected by default before the trader node (`data_vacuum_policy=reject`, typed `DataVacuumError`; set `warn` or `run_robust --allow-degraded` to keep degraded reports). Core categories fall back through a vendor chain (`yfinance → alpha_vantage` → `sec_edgar` for fundamentals) so a single-vendor outage degrades instead of vacuuming. Exact prices and indicator values cited by the Market Analyst must come from the verified market-data snapshot, so every numeric claim has a checkable source.
 
 Two optional loops close the cycle after a run: the causal memory log (`memory_enabled`, off by default — see [Persistence & recovery](#persistence--recovery)) resolves past same-ticker decisions against realized returns and injects lessons into the next run, and the offline self-improvement chain (IC pruning → config snapshot → validation gate — see [Backtest & validation gate](#backtest--validation-gate)).
 
@@ -459,7 +459,7 @@ One-line telemetry: `python scripts/run_baseline.py --smoke --profile --ticker <
 │   ├── batch/                # multi-ticker concurrent runner + filelock
 │   ├── monitoring/           # dashboard (HTML dashboard)
 │   ├── llm_clients/          # multi-provider adapters + rate limiter + shared httpx
-│   ├── cli/                  # CLI: analyze / batch / verify-history / scoreboard / memory-resolve / config-check / snapshot / ic-cycle
+│   ├── cli/                  # CLI: analyze / batch / verify-history / scoreboard / memory-resolve / config-check / snapshot / ic-cycle / ledger-compact
 │   ├── default_config.py     # config + env mapping
 │   ├── accuracy.py           # rating-vs-outcome verification (verify-history)
 │   ├── tickets.py            # ExecutionTicket: the single cross-stage trading object

@@ -1763,12 +1763,12 @@ class TestR17G1StocktwitsStaleCache:
         assert out == self._STALE_RENDER
         assert [(r.name, r.getMessage()) for r in caplog.records] == [(
             "yialpha.dataflows.disk_cache",
-            f"stocktwits: fetch failed; serving STALE cache for {cache_file} (age 0.0 days)",
+            f"stocktwits: fetch failed; serving STALE cache for {cache_file} (age 10.0 minutes)",
         )]
         assert quality.snapshot_quality() == [{
             "method": "stocktwits/stream_NVDA.json",
             "kind": quality.KIND_STALE_CACHE,
-            "detail": "served stale cache (age 0.0 days) after fetch failure",
+            "detail": "served stale cache (age 10.0 minutes) after fetch failure",
             "qualifier": "",
         }]
 
@@ -2654,12 +2654,12 @@ class TestR17G1YfNewsStaleSearchCache:
         assert again == first
         assert [(r.name, r.getMessage()) for r in caplog.records] == [(
             "yialpha.dataflows.disk_cache",
-            f"yfnews: fetch failed; serving STALE cache for {entries[0]} (age 0.0 days)",
+            f"yfnews: fetch failed; serving STALE cache for {entries[0]} (age 1.0 hours)",
         )]
         assert quality.snapshot_quality() == [{
             "method": f"yfnews/{entries[0].name}",
             "kind": quality.KIND_STALE_CACHE,
-            "detail": "served stale cache (age 0.0 days) after fetch failure",
+            "detail": "served stale cache (age 1.0 hours) after fetch failure",
             "qualifier": "",
         }]
 

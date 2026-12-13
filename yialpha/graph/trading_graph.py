@@ -2843,10 +2843,6 @@ class YiAlphaGraph:
         from yialpha.dataflows import quality
         from yialpha.dataflows import tavily as tavily_vendor  # isort: skip
 
-        quality_block = quality.summarize_quality(
-            quality.snapshot_quality(), quality.snapshot_core_successes()
-        )
-        quality.reset_quality()
         # Drop the per-run prefetch scope with the ledger: a live bundle
         # snapshot is run-scoped by contract and must never serve a later
         # run in the same process.
@@ -2878,6 +2874,16 @@ class YiAlphaGraph:
                 (close, "fallback_loader") if close is not None
                 else (None, "unavailable")
             )
+
+        # The quality block is taken AFTER the fallback loader, which can
+        # record a core sentinel of its own (for a perp, a failed decision-time
+        # price load). It used to be taken first: that sentinel went into the
+        # freshly bound list of the NEXT run's context and never into this
+        # run's block — the log read clean and run_robust saw 0 (2026-12-13).
+        quality_block = quality.summarize_quality(
+            quality.snapshot_quality(), quality.snapshot_core_successes()
+        )
+        quality.reset_quality()
 
         entry = {
             "company_of_interest": final_state["company_of_interest"],

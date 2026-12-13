@@ -12,7 +12,7 @@ from web.app import app
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, logs_root):
     monkeypatch.setattr(runner, "registry", runner.TaskRegistry())
     with TestClient(app) as test_client:
         yield test_client
@@ -146,6 +146,8 @@ def test_reports_root_created_on_startup_not_import(monkeypatch, tmp_path):
     """
     target = tmp_path / "reports-root"
     monkeypatch.setattr(store, "REPORTS_ROOT", target)
+    # The startup run-lock probe reads the logs root at the same moment.
+    monkeypatch.setattr(store, "LOGS_ROOT", tmp_path / "logs")
     assert not target.exists()
     with TestClient(app):
         assert target.is_dir()

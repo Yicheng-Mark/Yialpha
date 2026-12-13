@@ -6,8 +6,10 @@ Pins the yialpha.instruments package and its two integration seams:
     — non-US equity, commodity, index, premarket — land in ``unknown_perp``
     with a machine-readable reason instead of silently masquerading as US
     stocks or pure crypto),
-  * snapshot persistence (append-only PK dedupe, filter parsing, ms-epoch
-    onboard conversion, fail-soft),
+  * snapshot persistence (write-on-change content dedupe, PK dedupe, filter
+    parsing, ms-epoch onboard conversion, fail-soft),
+  * compaction of the repeats older ledgers collected (dry run, apply,
+    point-in-time answers unchanged, fail-soft),
   * point-in-time ``classify_perp`` (as-of bounds, listed_asof transitions,
     bare-date conservatism, memo auto-invalidation),
   * the routing flag matrix (flag OFF = legacy bytes; flag ON = registry
@@ -30,6 +32,7 @@ import json
 import logging
 import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,6 +51,7 @@ from yialpha.instruments.registry import (
     SOURCE_EXCHANGEINFO,
     SOURCE_REGISTRY_EMPTY,
     classify_perp,
+    compact_instrument_snapshots,
     registry_available_at_values,
     reset_registry_cache_for_test,
     snapshot_instruments,
@@ -58,7 +62,7 @@ from yialpha.instruments.sessions import (
     SESSION_EXCHANGE,
     trading_sessions_between,
 )
-from yialpha.ledger.sqlite import get_connection
+from yialpha.ledger.sqlite import get_connection, ledger_db_path
 
 # 2026-02-02T05:20:00Z — same fixture epoch test_instrument_routing.py pins.
 _ONBOARD_MS = 1_770_000_000_000
@@ -244,13 +248,20 @@ class TestSnapshotInstruments:
         assert tencent["unsupported_reason"] == "unsupported-contract-type:HK_EQUITY"
         assert tencent["session_calendar"] is None
 
-    def test_primary_key_dedupes_same_available_at(self):
+    def test_same_available_at_and_unchanged_row_are_not_written_again(self):
         rows = [_sym("MUUSDT", "EQUITY")]
         assert snapshot_instruments(rows, _T1) == 1
-        assert snapshot_instruments(rows, _T1) == 0  # INSERT OR IGNORE dedupe
+        assert snapshot_instruments(rows, _T1) == 0  # INSERT OR IGNORE on the primary key
         assert registry_available_at_values("MUUSDT") == [_T1]
-        assert snapshot_instruments(rows, _T2) == 1  # append-only new snapshot
+        # A later warm with the same content learns nothing: no new row, and
+        # the answer keeps the time at which that content was first seen.
+        assert snapshot_instruments(rows, _T2) == 0
+        assert registry_available_at_values("MUUSDT") == [_T1]
+        assert classify_perp("MUUSDT").snapshot_available_at == _T1
+        # A changed row is appended — history grows, it is never mutated.
+        assert snapshot_instruments([_sym("MUUSDT", "COIN")], _T2) == 1
         assert registry_available_at_values("MUUSDT") == [_T1, _T2]
+        assert classify_perp("MUUSDT", as_of="2026-03-15").instrument_class == "stock_perp"
 
     def test_min_notional_accepts_legacy_minNotional_key(self):
         rows = [
@@ -294,6 +305,216 @@ class TestSnapshotInstruments:
 
         monkeypatch.setattr(registry, "ledger_transaction", _failing_transaction)
         assert snapshot_instruments([_sym()], _T1) == 0  # never raises
+
+
+# ---- write-on-change: a row identical to the latest one is skipped ----------
+
+
+_T3 = "2026-05-01T00:00:00+00:00"
+_JUN = "2026-06-01T00:00:00+00:00"
+_JUL = "2026-07-01T00:00:00+00:00"
+_AUG = "2026-08-01T00:00:00+00:00"
+
+
+@pytest.mark.unit
+class TestSnapshotContentDedup:
+    """Until 2026-12-13 every warm appended its whole payload (about 958 rows,
+    2 MB, per analysis attempt, three quarters of them byte-identical to the
+    row before). A symbol whose row did not change is no longer written again."""
+
+    PAYLOAD = [
+        _sym("MUUSDT", "EQUITY"),
+        _sym("BTCUSDT", "COIN"),
+        _sym("TENCENTUSDT", "HK_EQUITY"),  # several NULL derived columns
+    ]
+
+    def test_whole_payload_rewarmed_unchanged_writes_nothing(self):
+        assert snapshot_instruments(self.PAYLOAD, _T1) == 3
+        assert snapshot_instruments(self.PAYLOAD, _T2) == 0
+        assert snapshot_instruments(self.PAYLOAD, _T3) == 0
+        for row in self.PAYLOAD:
+            assert registry_available_at_values(row["symbol"]) == [_T1]
+
+    def test_only_the_symbols_that_changed_get_a_new_row(self):
+        snapshot_instruments(self.PAYLOAD, _T1)
+        changed = [
+            _sym("MUUSDT", "COIN"),  # reclassified
+            self.PAYLOAD[1],  # unchanged
+            _sym("TENCENTUSDT", "HK_EQUITY", status="BREAK"),  # status moved
+        ]
+        assert snapshot_instruments(changed, _T2) == 2
+        assert registry_available_at_values("MUUSDT") == [_T1, _T2]
+        assert registry_available_at_values("BTCUSDT") == [_T1]
+        assert registry_available_at_values("TENCENTUSDT") == [_T1, _T2]
+        # Point-in-time answers before the change are untouched.
+        assert classify_perp("MUUSDT", as_of="2026-03-15").instrument_class == "stock_perp"
+        assert classify_perp("MUUSDT").instrument_class == "pure_crypto_perp"
+
+    def test_change_and_revert_is_recorded_both_times(self):
+        rows = [_sym("MUUSDT", "EQUITY")]
+        snapshot_instruments(rows, _T1)
+        snapshot_instruments([_sym("MUUSDT", "COIN")], _T2)
+        snapshot_instruments(rows, _T3)
+        assert registry_available_at_values("MUUSDT") == [_T1, _T2, _T3]
+        assert classify_perp("MUUSDT", as_of="2026-03-15").instrument_class == "stock_perp"
+        assert classify_perp("MUUSDT", as_of=_T2).instrument_class == "pure_crypto_perp"
+        assert classify_perp("MUUSDT", as_of="2026-04-15").instrument_class == "pure_crypto_perp"
+        assert classify_perp("MUUSDT").instrument_class == "stock_perp"
+
+    def test_any_payload_change_is_a_new_row(self):
+        # tickSize lives in raw_payload and in the derived tick_size column.
+        snapshot_instruments([_sym(filters=[{"filterType": "PRICE_FILTER", "tickSize": "0.0010"}])], _T1)
+        snapshot_instruments([_sym(filters=[{"filterType": "PRICE_FILTER", "tickSize": "0.0010"}])], _T2)
+        snapshot_instruments([_sym(filters=[{"filterType": "PRICE_FILTER", "tickSize": "0.0100"}])], _T3)
+        assert registry_available_at_values("MUUSDT") == [_T1, _T3]
+        assert classify_perp("MUUSDT").tick_size == pytest.approx(0.01)
+
+    def test_content_columns_follow_the_insert_tuple(self):
+        """The write side compares ``params[2:-1]`` with the stored content
+        columns: both must be :data:`registry._CONTENT_COLUMNS`, in order."""
+        rows = [_sym("MUUSDT", "EQUITY"), _sym("BTCUSDT", "COIN", onboard_ms=None)]
+        snapshot_instruments(rows, _T1)
+        conn = get_connection(readonly=True)
+        for row in rows:
+            stored = conn.execute(
+                f"SELECT {registry._CONTENT_SQL} FROM instrument_snapshots "
+                "WHERE symbol = ?",
+                (row["symbol"],),
+            ).fetchone()
+            params = registry._row_to_params(row, _T1, "created_at")
+            assert stored is not None and tuple(stored) == params[2:-1]
+
+    def test_unchanged_warm_leaves_the_answer_as_it_was(self):
+        snapshot_instruments([_sym("MUUSDT", "EQUITY")], _T1)
+        first = classify_perp("MUUSDT")
+        assert first.snapshot_available_at == _T1
+        assert snapshot_instruments([_sym("MUUSDT", "EQUITY")], _T2) == 0
+        assert classify_perp("MUUSDT") == first
+
+
+@pytest.mark.unit
+class TestCompactInstrumentSnapshots:
+    """``compact_instrument_snapshots`` clears what ledgers collected while
+    every warm still appended its whole payload."""
+
+    @staticmethod
+    def _legacy_warms(monkeypatch, *warms: tuple[str, list[dict[str, Any]]]) -> None:
+        """Warms the way they behaved before 2026-12-13: append everything."""
+        with monkeypatch.context() as patch:
+            patch.setattr(registry, "_same_content", lambda left, right: False)
+            for stamp, rows in warms:
+                snapshot_instruments(rows, stamp)
+
+    #: Before the first warm, between and on warm stamps, and unbounded.
+    BOUNDS = (
+        "2026-02-01", _T1, "2026-03-15", _T2, _T3, "2026-05-15", _JUN, _JUL, _AUG, None,
+    )
+
+    def _classes(self, symbol: str) -> list[str]:
+        """The classification at every bound in ``BOUNDS``."""
+        return [classify_perp(symbol, as_of=bound).instrument_class for bound in self.BOUNDS]
+
+    def test_dry_run_counts_and_deletes_nothing(self, monkeypatch):
+        payload = [_sym("MUUSDT", "EQUITY"), _sym("BTCUSDT", "COIN")]
+        self._legacy_warms(monkeypatch, *[(stamp, payload) for stamp in (_T1, _T2, _T3)])
+        report = compact_instrument_snapshots()
+        assert report["applied"] is False
+        assert (report["rows"], report["redundant"], report["deleted"]) == (6, 4, 0)
+        assert report["bytes"] > 0 and "bytes_after" not in report
+        assert registry_available_at_values("MUUSDT") == [_T1, _T2, _T3]
+        assert registry_available_at_values("BTCUSDT") == [_T1, _T2, _T3]
+
+    def test_apply_removes_the_repeats_and_keeps_every_answer(self, monkeypatch):
+        equity = [_sym("MUUSDT", "EQUITY"), _sym("BTCUSDT", "COIN")]
+        coin = [_sym("MUUSDT", "COIN"), _sym("BTCUSDT", "COIN")]
+        self._legacy_warms(
+            monkeypatch, (_T1, equity), (_T2, equity), (_T3, equity),
+            (_JUN, coin), (_JUL, coin), (_AUG, equity),
+        )
+        before = {symbol: self._classes(symbol) for symbol in ("MUUSDT", "BTCUSDT")}
+        assert before["MUUSDT"] == [
+            "unknown_perp", "stock_perp", "stock_perp", "stock_perp", "stock_perp",
+            "stock_perp", "pure_crypto_perp", "pure_crypto_perp", "stock_perp", "stock_perp",
+        ]
+        assert before["BTCUSDT"] == ["unknown_perp"] + ["pure_crypto_perp"] * 9
+
+        report = compact_instrument_snapshots(apply=True)
+
+        assert report["applied"] is True
+        assert (report["rows"], report["redundant"], report["deleted"]) == (12, 8, 8)
+        assert report["bytes_after"] <= report["bytes"]
+        assert registry_available_at_values("MUUSDT") == [_T1, _JUN, _AUG]
+        assert registry_available_at_values("BTCUSDT") == [_T1]
+        # Read the compacted table, not the memo.
+        reset_registry_cache_for_test()
+        assert {symbol: self._classes(symbol) for symbol in before} == before
+        # The one visible change: an answer whose newest row was a repeat now
+        # carries the time at which that content was first seen.
+        assert classify_perp("MUUSDT", as_of="2026-05-15").snapshot_available_at == _T1
+
+    def test_apply_gives_the_disk_space_back(self, monkeypatch):
+        """The file on disk shrinks, not just the logical size.
+
+        VACUUM rebuilds the database inside the write-ahead log; without the
+        checkpoint after it the main file kept its old size (105.7 MB on disk
+        for 3.6 MB of rows, on a copy of a real ledger).
+        """
+        payload = [_sym("MUUSDT", "EQUITY"), _sym("BTCUSDT", "COIN")]
+        stamps = [
+            f"2026-03-01T{hour:02d}:{minute:02d}:00+00:00"
+            for hour in range(24)
+            for minute in range(20)
+        ]
+        self._legacy_warms(monkeypatch, *[(stamp, payload) for stamp in stamps])
+        ledger = Path(ledger_db_path())
+        before = ledger.stat().st_size
+
+        report = compact_instrument_snapshots(apply=True)
+
+        assert (report["rows"], report["deleted"]) == (960, 958)
+        after = ledger.stat().st_size
+        assert after < before
+        assert report["bytes_after"] == after
+
+    def test_apply_leaves_a_ledger_without_repeats_alone(self):
+        snapshot_instruments([_sym("MUUSDT", "EQUITY")], _T1)
+        snapshot_instruments([_sym("MUUSDT", "EQUITY")], _T2)  # write-on-change: no row
+        report = compact_instrument_snapshots(apply=True)
+        assert (report["rows"], report["redundant"], report["deleted"]) == (1, 0, 0)
+        assert report["applied"] is False and "bytes_after" not in report
+
+    def test_dry_run_only_opens_the_ledger_read_only(self, monkeypatch):
+        snapshot_instruments([_sym()], _T1)
+        opened: list[bool] = []
+        real = registry.get_connection
+
+        def spy(*, readonly: bool = False):
+            opened.append(readonly)
+            return real(readonly=readonly)
+
+        monkeypatch.setattr(registry, "get_connection", spy)
+
+        assert compact_instrument_snapshots()["redundant"] == 0
+        assert opened == [True]  # never a write-side open
+
+    def test_missing_ledger_reports_zeros(self, tmp_path):
+        set_config({"ledger_db_path": str(tmp_path / "missing" / "portfolio.db")})
+        assert compact_instrument_snapshots(apply=True) == {
+            "applied": False, "rows": 0, "redundant": 0, "deleted": 0, "bytes": 0,
+        }
+
+    def test_sqlite_failure_is_fail_soft(self, monkeypatch, caplog):
+        snapshot_instruments([_sym()], _T1)
+
+        def boom(*, readonly: bool = False):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(registry, "get_connection", boom)
+        with caplog.at_level(logging.WARNING, logger="yialpha.instruments.registry"):
+            report = compact_instrument_snapshots(apply=True)
+        assert report["applied"] is False and report["deleted"] == 0
+        assert "disk I/O error" in report["error"]
+        assert any("compaction failed" in rec.message for rec in caplog.records)
 
 
 # ---- point-in-time classify_perp ----------------------------------------------
@@ -378,7 +599,7 @@ class TestClassifyPerpPIT:
 
     def test_registry_available_at_values_test_helper(self):
         snapshot_instruments([_sym()], _T1)
-        snapshot_instruments([_sym()], _T2)
+        snapshot_instruments([_sym("MUUSDT", "COIN")], _T2)  # changed row: new timestamp
         assert registry_available_at_values("MUUSDT") == [_T1, _T2]
         assert registry_available_at_values("NOVAUSDT") == []
 

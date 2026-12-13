@@ -81,8 +81,14 @@ logger = logging.getLogger(__name__)
 
 _VISION_BASE = "https://data.binance.vision"
 _VISION_HOST = "data.binance.vision"
-# Binaries can be multi-MB zips — generous-but-bounded read phase.
-_TIMEOUT = (5, 60)
+# Binaries can be multi-MB zips — generous-but-bounded read phase. The
+# connect value bounds each blocking step of the set-up (TCP, the proxy's
+# CONNECT reply, the TLS handshake) and was 5 s until 2026-12-13 — the same
+# knife-edge as the fapi client's (see dataflows/binance.py): behind a proxy
+# that usually answers in 0.45 s but took 3.4–4.6 s and sometimes longer, two
+# legs of a real perp run that had to download their archives (book depth,
+# metrics) came back unavailable with `Read timed out. (read timeout=5)`.
+_TIMEOUT = (10, 60)
 # Cache namespace under <data_cache_dir>/; filename = the archive zip name.
 _VENDOR_CACHE = "binance_vision"
 # Archived files are immutable once published — a cached copy never goes

@@ -44,6 +44,7 @@ _DIRECT_READ_KEYS = {
     "YIALPHA_SENTIMENT_PARALLEL_FETCH",  # agents/analysts/sentiment_analyst.py
     "YIALPHA_TAVILY_BUDGET_SPLIT",  # dataflows/tavily.py:_budget_split
     "YIALPHA_ROBUST_CHILD_SCRIPT",  # scripts/run_robust.py
+    "YIALPHA_RUN_LOCK_TIMEOUT_S",   # batch/locks.py:run_lock_timeout_s
 }
 
 

@@ -73,6 +73,10 @@ class DecisionRecord:
     price_basis: str  # logged basis, "legacy" when the log predates T0-5
     asset_source: str  # "logged" | "inferred" — inference is a heuristic
     log_path: str
+    # ``data_quality.core_sentinel_count`` of the run: how many CORE data
+    # categories served no data before the decision. ``None`` — never 0 — for
+    # a log that does not carry the block (older runs): unknown, not clean.
+    core_sentinel_count: int | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -116,10 +120,24 @@ def scan_history(results_dir: str | Path | None = None) -> list[DecisionRecord]:
                 price_basis=str(basis),
                 asset_source=source,
                 log_path=str(log_path),
+                core_sentinel_count=_logged_core_sentinel_count(data),
             )
         )
     records.sort(key=lambda r: (r.ticker, r.trade_date))
     return records
+
+
+def _logged_core_sentinel_count(data: dict[str, Any]) -> int | None:
+    """The log's ``data_quality.core_sentinel_count``; ``None`` when it has none.
+
+    A log written before the data_quality block existed — or one whose block
+    is malformed — is unknown, never 0 (``False`` is not a count either).
+    """
+    block = data.get("data_quality")
+    count = block.get("core_sentinel_count") if isinstance(block, dict) else None
+    if isinstance(count, bool) or not isinstance(count, int):
+        return None
+    return count
 
 
 def _default_results_dir() -> Path:
@@ -423,10 +441,32 @@ def _outcome_label(rating: str, raw_return: float | None) -> str:
     return "neutral"  # Hold: no directional claim to score
 
 
+def _is_degraded(record: DecisionRecord) -> bool:
+    """Whether the run decided without core data (``core_sentinel_count`` > 0).
+
+    A record whose log carries no count (an older run) is unknown — it is
+    scored, not assumed degraded.
+    """
+    count = getattr(record, "core_sentinel_count", None)
+    return isinstance(count, (int, float)) and not isinstance(count, bool) and count > 0
+
+
 def build_accuracy_report(
-    records: list[DecisionRecord], holding_days: int = 5
+    records: list[DecisionRecord],
+    holding_days: int = 5,
+    include_degraded: bool = False,
 ) -> dict[str, Any]:
-    """Aggregate forward outcomes across all scanned records."""
+    """Aggregate forward outcomes across all scanned records.
+
+    A DEGRADED run (``core_sentinel_count`` > 0: the PM decided without core
+    data) is left out of every aggregate by default — its outcome says
+    nothing about the strategy, only about the data outage — and counted
+    under ``excluded_degraded``. It is not invisible: every row of the
+    per-rating / per-ticker tables states how many runs of that key were
+    excluded (``excluded_degraded``), and the record keeps its count.
+    ``include_degraded=True`` scores those runs like any other. The
+    pending / unscorable accounting of the scored runs is unchanged.
+    """
     rows: list[dict[str, Any]] = []
     by_rating: dict[str, dict[str, Any]] = {}
     by_ticker: dict[str, dict[str, Any]] = {}
@@ -434,8 +474,25 @@ def build_accuracy_report(
     hold_returns: list[float] = []
     pending = 0
     excluded_unscorable = 0
+    excluded_degraded = 0
+    degraded_scored = 0
 
     for record in records:
+        if _is_degraded(record):
+            if not include_degraded:
+                # Not scored (no forward fetch either), but each table still
+                # states how many runs of this rating / ticker it left out.
+                excluded_degraded += 1
+                rows.append({
+                    **asdict(record),
+                    "outcome": "excluded_degraded",
+                    "forward_return": None,
+                })
+                _bucket(by_rating, record.rating)["excluded_degraded"] += 1
+                _bucket(by_ticker, record.ticker)["excluded_degraded"] += 1
+                continue
+            degraded_scored += 1
+
         outcome = forward_outcome(record, holding_days=holding_days)
         # A returned dict with raw_return=None is UNSCORABLE (non-finite
         # close in the window) — distinct from pending (outcome is None):
@@ -488,6 +545,8 @@ def build_accuracy_report(
                     if bucket["directional"]
                     else None
                 ),
+                # Runs of this key left out of the aggregates (degraded).
+                "excluded_degraded": bucket["excluded_degraded"],
             }
         return finalized
 
@@ -495,9 +554,12 @@ def build_accuracy_report(
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "holding_days": holding_days,
         "total_runs": len(records),
-        "scored": len(records) - pending - excluded_unscorable,
+        "scored": len(records) - pending - excluded_unscorable - excluded_degraded,
         "pending": pending,
         "excluded_unscorable": excluded_unscorable,
+        "excluded_degraded": excluded_degraded,
+        "include_degraded": bool(include_degraded),
+        "degraded_scored": degraded_scored,
         "direction": {
             **directional,
             "hit_rate": (
@@ -516,7 +578,7 @@ def build_accuracy_report(
 def _bucket(store: dict[str, dict[str, Any]], key: str) -> dict[str, Any]:
     if key not in store:
         store[key] = {
-            "returns": [], "directional": 0, "hits": 0,
+            "returns": [], "directional": 0, "hits": 0, "excluded_degraded": 0,
         }
     return store[key]
 
@@ -533,7 +595,22 @@ def render_markdown(report: dict[str, Any]) -> str:
             f", unscorable {report['excluded_unscorable']} "
             "(non-finite forward close — excluded from every aggregate)"
         )
+    if report.get("excluded_degraded"):
+        scanned += (
+            f", degraded {report['excluded_degraded']} "
+            "(decided without core data — excluded from every aggregate; "
+            "`--include-degraded` scores them)"
+        )
+    if report.get("degraded_scored"):
+        scanned += f", degraded {report['degraded_scored']} scored (--include-degraded)"
     scanned += ")"
+    # Runs left out of the aggregates get a column in both tables, so each row
+    # states what it lost (absent when nothing was excluded: nothing to state).
+    lost_head = " degraded excl. |" if report.get("excluded_degraded") else ""
+    lost_rule = "---:|" if lost_head else ""
+
+    def _lost(bucket: dict[str, Any]) -> str:
+        return f" {bucket.get('excluded_degraded', 0)} |" if lost_head else ""
     lines = [
         "# Rating accuracy report",
         "",
@@ -564,8 +641,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             "not scored for direction)"
         )
 
-    lines += ["", "## By rating", "", "| Rating | n | mean fwd ret | directional n | hit rate |",
-              "|---|---:|---:|---:|---:|"]
+    lines += ["", "## By rating", "",
+              "| Rating | n | mean fwd ret | directional n | hit rate |" + lost_head,
+              "|---|---:|---:|---:|---:|" + lost_rule]
     for rating, bucket in report["by_rating"].items():
         mean = (
             f"{bucket['mean_return']:+.2%}"
@@ -576,11 +654,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"| {rating} | {bucket['n']} | {mean} | "
-            f"{bucket['directional_n']} | {rate} |"
+            f"{bucket['directional_n']} | {rate} |" + _lost(bucket)
         )
 
-    lines += ["", "## By ticker", "", "| Ticker | n | directional n | hit rate | mean fwd ret |",
-              "|---|---:|---:|---:|---:|"]
+    lines += ["", "## By ticker", "",
+              "| Ticker | n | directional n | hit rate | mean fwd ret |" + lost_head,
+              "|---|---:|---:|---:|---:|" + lost_rule]
     for ticker, bucket in report["by_ticker"].items():
         mean = (
             f"{bucket['mean_return']:+.2%}"
@@ -591,7 +670,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"| {ticker} | {bucket['n']} | {bucket['directional_n']} | "
-            f"{rate} | {mean} |"
+            f"{rate} | {mean} |" + _lost(bucket)
         )
 
     inferred = [
@@ -637,11 +716,19 @@ _sanitize_nonfinite = sanitize_nonfinite
 
 
 def verify_history(
-    results_dir: str | Path | None = None, holding_days: int = 5
+    results_dir: str | Path | None = None,
+    holding_days: int = 5,
+    include_degraded: bool = False,
 ) -> tuple[dict[str, Any], Path, Path]:
-    """Scan → score → write ``accuracy_report.{json,md}``; returns the report."""
+    """Scan → score → write ``accuracy_report.{json,md}``; returns the report.
+
+    ``include_degraded`` scores DEGRADED runs (decided without core data);
+    by default they are counted separately and excluded from every aggregate.
+    """
     records = scan_history(results_dir)
-    report = build_accuracy_report(records, holding_days=holding_days)
+    report = build_accuracy_report(
+        records, holding_days=holding_days, include_degraded=include_degraded
+    )
 
     root = Path(results_dir) if results_dir else _default_results_dir()
     out_dir = root / "accuracy"

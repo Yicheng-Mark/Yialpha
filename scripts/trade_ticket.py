@@ -23,7 +23,6 @@ agent / 图 / 数据流，零影响（符合「增强层零影响」铁律）。
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import math
 import os
@@ -31,11 +30,19 @@ import re
 import sys
 from pathlib import Path
 
-# Windows 控制台是 GBK(cp936)，打印中文/符号会 UnicodeEncodeError —— 强制 UTF-8
-# （stderr 同样：✗/中文错误信息也走错误流，单改 stdout 不够）
-with contextlib.suppress(Exception):
-    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
-    sys.stderr.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+# Windows 控制台是 GBK(cp936)，打印中文/符号会 UnicodeEncodeError —— 共享 bootstrap
+# 把两个流都强制成 UTF-8（stderr 同样：✗/中文错误信息也走错误流，单改 stdout 不够）。
+# 本脚本自己的目录先进 sys.path（``import _bootstrap`` 用：直接运行时 sys.path[0]
+# 就是它，但 spec_from_file_location 加载时不会自动加）；bootstrap 再把**本检出**的
+# 项目根插到最前——此前没有这一步，从另一份检出运行时 ``import yialpha`` 静默落到
+# 解释器里已安装（editable）的那一份。
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import _bootstrap  # noqa: E402
+
+_bootstrap.bootstrap()  # 项目根 sys.path + UTF-8 控制台（Windows GBK）
 
 # ---------------------------------------------------------------------------
 # 资产类型 / 方向 / 评级 常量
@@ -219,6 +226,10 @@ def parse_pm_decision(md: str) -> dict:
         # 量化风控覆盖层字段（risk_enabled=True 时追加；ATR 止损 / 爆仓体制 / 目标仓位）
         "ovl_action": None, "ovl_target_weight": None, "ovl_stop": None,
         "ovl_entry_ref": None, "ovl_drawdown_regime": None,
+        # 框架的可交易性判定（overlay 票据段的第一条 bullet，见
+        # yialpha/tickets.py::render_ticket_lines）：TRADEABLE / NO_TRADE /
+        # UNEVALUATED，括号里是原因。
+        "ovl_tradeability": None, "ovl_tradeability_reason": None,
     }
 
     # 评级：**Rating**: X（5 档权威）
@@ -258,7 +269,45 @@ def parse_pm_decision(md: str) -> dict:
     if dr:
         mm = re.search(r"(normal|caution|no_new|hard_stop)", dr, re.I)
         out["ovl_drawdown_regime"] = mm.group(1).lower() if mm else None
+    tv = ovl("Tradeability")
+    if tv:
+        mm = re.match(r"\s*(TRADEABLE|NO_TRADE|UNEVALUATED)\b\s*(?:\(([^)]*)\))?", tv, re.I)
+        if mm:
+            out["ovl_tradeability"] = mm.group(1).upper()
+            out["ovl_tradeability_reason"] = (mm.group(2) or "").strip() or None
     return out
+
+
+# NO_TRADE 的原因（yialpha/risk/tradeability.py 的 REASON_* 稳定字符串）。
+NO_TRADE_REASON_CN = {
+    "hold_rating_no_directional_trade": "Hold 评级没有方向性交易",
+    "data_invalid_run_refused": "数据无效，运行已被拒绝",
+    "critical_data_missing": "关键数据缺失，判定是在缺数据的情况下做出的",
+    "no_target_price": "没有目标价，算不出期望边际",
+    "invalid_target_price": "目标价无效",
+    "no_reference_price": "没有参考价",
+    "cost_estimate_not_finite": "成本估计不是有限数",
+    "net_edge_at_or_below_zero": "扣除成本后的净边际 ≤ 0，执行没有正期望",
+}
+
+
+# complete_report.md「## Data Quality」段里的核心降级横幅
+# （yialpha/reporting.py::_render_data_quality）。
+_DEGRADED_RE = re.compile(r"⚠\s*\*\*DEGRADED RUN\*\*:\s*(\d+)\s+core data categor")
+
+
+def read_run_quality(report_dir: Path) -> dict:
+    """这份报告运行时有多少个核心数据类目没拿到可用数据。
+
+    只读 complete_report.md：横幅是写报告时由运行的 ``data_quality`` 块渲染
+    出来的，也是人打开报告时看到的那一行。返回 ``{"degraded": bool,
+    "core_sentinel_count": int}``；没有报告或没有横幅即 ``0``。
+    """
+    p = report_dir / "complete_report.md"
+    md = p.read_text(encoding="utf-8", errors="ignore") if p.exists() else ""
+    m = _DEGRADED_RE.search(md)
+    core = int(m.group(1)) if m else 0
+    return {"degraded": core > 0, "core_sentinel_count": core}
 
 
 def parse_market(md: str) -> dict:
@@ -349,8 +398,13 @@ def resolve_levels(parsed_trader, parsed_pm, parsed_market, direction):
     return entry, stop, atr
 
 
-def build_ticket(report_dir: Path, capital: float, profile: str) -> dict:
-    """读报告 + 算交易单。返回结构化 dict。"""
+def build_ticket(report_dir: Path, capital: float, profile: str,
+                 allow_degraded: bool = False) -> dict:
+    """读报告 + 算交易单。返回结构化 dict。
+
+    ``allow_degraded``：报告是降级运行（有核心数据类目没拿到数据）时照常
+    出单，只在单头挂警告；默认拒出。
+    """
     def read(rel):
         p = report_dir / rel
         return p.read_text(encoding="utf-8", errors="ignore") if p.exists() else ""
@@ -399,6 +453,17 @@ def build_ticket(report_dir: Path, capital: float, profile: str) -> dict:
         regime in ("no_new", "hard_stop")
         or parsed_pm["ovl_action"] == "blocked"
     )
+    # 同义拒绝的另外两处（2026-12-13）：
+    # ① 框架的可交易性判定是 NO_TRADE——此前只认熔断，一张 overlay 写着
+    #   「Tradeability: NO_TRADE (critical_data_missing)」「Stop-loss not set」
+    #   的报告照样出满杠杆进场单，止损还是拿 trader.md 里的 ATR 现推的。
+    #   NO_TRADE 的语义就是「拒绝执行」，与熔断的 blocked 同级。
+    # ② 报告是降级运行——评级是在缺核心数据的情况下给出的，按它定杠杆、
+    #   止损和爆仓价等于把缺失当精确。--allow-degraded 是知情的逃生口。
+    tradeability = parsed_pm.get("ovl_tradeability")
+    untradeable = tradeability == "NO_TRADE"
+    run_quality = read_run_quality(report_dir)
+    degraded = run_quality["degraded"] and not allow_degraded
 
     ticket = {
         "ticker": ticker,
@@ -421,11 +486,22 @@ def build_ticket(report_dir: Path, capital: float, profile: str) -> dict:
         "capital": capital,
         "risk_profile": profile,
         "blocked_by_breaker": blocked,
+        "tradeability": tradeability,
+        "tradeability_reason": parsed_pm.get("ovl_tradeability_reason"),
+        "blocked_by_tradeability": untradeable,
+        "run_quality": run_quality,
+        "blocked_by_degraded": degraded,
     }
 
-    if direction == "hold" or blocked or entry is None or stop is None:
-        ticket["status"] = ("no_trade_breaker" if blocked else
-                            "no_trade_hold" if direction == "hold" else "missing_levels")
+    if (direction == "hold" or blocked or entry is None or stop is None
+            or untradeable or degraded):
+        ticket["status"] = (
+            "no_trade_breaker" if blocked
+            else "no_trade_hold" if direction == "hold"
+            else "no_trade_degraded" if degraded
+            else "no_trade_tradeability" if untradeable
+            else "missing_levels"
+        )
         return ticket
     # 退化位价防护（与 render 路径的突破空序列防护同一缺陷类）：止损 = 入场
     # → stop_dist = 0 → 名义仓位除零掀翻整张单；入场 ≤ 0 是无效价（解析出
@@ -586,9 +662,20 @@ def render_ticket(t: dict) -> str:
                  f"资金 {_money(t['capital'])} · 风险偏好 `{t['risk_profile']}`")
     lines.append("")
 
+    if t.get("tradeability"):
+        reason = t.get("tradeability_reason")
+        lines.append(f"> 框架可交易性判定：`{t['tradeability']}`"
+                     + (f"（{reason}）" if reason else ""))
+    quality = t.get("run_quality") or {}
+    if quality.get("degraded"):
+        lines.append(
+            f"> ⚠️ **降级运行**：{quality['core_sentinel_count']} 个核心数据类目没拿到可用数据，"
+            "本单按 `--allow-degraded` 放行——评级是在缺数据的情况下给出的。")
+
     # ---- 不进场情形 ----
     if t["status"] in (
-        "no_trade_hold", "no_trade_breaker", "missing_levels", "degenerate_levels",
+        "no_trade_hold", "no_trade_breaker", "no_trade_tradeability",
+        "no_trade_degraded", "missing_levels", "degenerate_levels",
     ):
         if t["status"] == "no_trade_breaker":
             lines.append("## ⛔ 不建议进场 —— 框架风控拒绝部署")
@@ -622,6 +709,23 @@ def render_ticket(t: dict) -> str:
             lines.append("Hold 评级意味着多空力量均衡，强行套杠杆没有统计优势。"
                          "若你非要进场，至少等评级转为 Overweight/Underweight，"
                          "或价格突破关键位后再用本单的条件单逻辑。")
+        elif t["status"] == "no_trade_degraded":
+            core = quality.get("core_sentinel_count")
+            lines.append("## ⛔ 不建议进场 —— 报告是降级运行")
+            lines.append(
+                f"这次分析有 **{core}** 个核心数据类目没拿到可用数据"
+                "（见 complete_report.md 的「## Data Quality」段），评级是在缺数据的"
+                "情况下给出的；据此定杠杆、止损和爆仓价，等于把缺失当成精确。")
+            lines.append("先重跑分析（`run_robust.py` 默认把降级运行当失败重试）；"
+                         "确认要按这份报告出单，加 `--allow-degraded`。")
+        elif t["status"] == "no_trade_tradeability":
+            reason = t.get("tradeability_reason")
+            why = NO_TRADE_REASON_CN.get(reason)
+            detail = f"`{reason}`：{why}" if why else (reason or "报告未给出原因")
+            lines.append("## ⛔ 不建议进场 —— 框架判定不可交易")
+            lines.append(f"风控覆盖层的 **Tradeability = NO_TRADE**（{detail}）。")
+            lines.append("NO_TRADE 的语义是框架拒绝执行这笔交易，票据与它同义拒绝；"
+                         "不要绕过它手动进场。")
         else:
             lines.append("## ⚠️ 无法生成交易单")
             lines.append("报告里没有可解析的入场价/止损价。请在 trader.md / decision.md "
@@ -792,6 +896,8 @@ def main():
     ap.add_argument("--risk-profile", choices=["conservative", "moderate", "aggressive"],
                     default="moderate", help="风险偏好（默认 moderate）")
     ap.add_argument("--json", action="store_true", help="输出 JSON（便于机器读取）")
+    ap.add_argument("--allow-degraded", action="store_true",
+                    help="报告是降级运行（有核心数据类目没拿到数据）时照常出单；默认拒出")
     args = ap.parse_args()
 
     capital = args.capital
@@ -810,7 +916,8 @@ def main():
         sys.exit(2)
 
     report_dir = find_report(ticker=args.ticker, report_dir=args.report_dir)
-    ticket = build_ticket(report_dir, capital, args.risk_profile)
+    ticket = build_ticket(report_dir, capital, args.risk_profile,
+                          allow_degraded=args.allow_degraded)
 
     if args.json:
         print(json.dumps(ticket, ensure_ascii=False, indent=2, default=str))

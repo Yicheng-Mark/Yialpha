@@ -13,7 +13,11 @@ import requests
 
 from yialpha.dataflows import binance, binance_http
 from yialpha.dataflows.config import set_config
-from yialpha.dataflows.errors import NoMarketDataError, VendorRateLimitError
+from yialpha.dataflows.errors import (
+    NoMarketDataError,
+    VendorRateLimitError,
+    VendorTransportError,
+)
 
 # --- fakes -------------------------------------------------------------------
 
@@ -155,15 +159,23 @@ def test_retry_succeeds_on_transient(monkeypatch):
 
 
 @pytest.mark.unit
-def test_retry_exhausted_raises_nomarketdata(monkeypatch):
+def test_retry_exhausted_raises_transport_error_with_the_cause(monkeypatch):
+    # Until 2026-12-13 the spent budget was reported as NoMarketDataError
+    # ("Binance unreachable after 2 retries (ConnectionError)"), so the router
+    # told the analyst the SYMBOL may be invalid, delisted, not covered, and
+    # the ledger lost the cause. It is a transport error that keeps the cause.
     set_config({"binance_http_retries": 2})
     monkeypatch.setattr(binance.time, "sleep", lambda s: None)
-    scripted = _ScriptedGet([requests.ConnectionError("always fails")])
+    scripted = _ScriptedGet([requests.ConnectionError("connection reset by peer")])
     monkeypatch.setattr(binance.requests, "get", scripted)
 
-    with pytest.raises(NoMarketDataError):
+    with pytest.raises(VendorTransportError) as caught:
         binance._http_get("/fapi/v1/klines", {"symbol": "BTCUSDT"}, "BTCUSDT", "BTCUSDT")
     assert scripted.calls == 3          # 1 + 2 retries
+    assert not isinstance(caught.value, NoMarketDataError)
+    assert "Binance unreachable for BTCUSDT after 2 retries (3 attempts)" in str(caught.value)
+    assert "last attempt: connection reset by peer" in str(caught.value)
+    assert isinstance(caught.value.__cause__, requests.ConnectionError)
 
 
 @pytest.mark.unit
@@ -177,7 +189,7 @@ def test_retry_backoff_is_exponential(monkeypatch):
         _ScriptedGet([requests.ConnectionError("always fails")]),
     )
 
-    with pytest.raises(NoMarketDataError):
+    with pytest.raises(VendorTransportError):
         binance._http_get("/fapi/v1/klines", {"symbol": "BTCUSDT"}, "BTCUSDT", "BTCUSDT")
     assert sleeps == [2.0, 4.0, 8.0]
 

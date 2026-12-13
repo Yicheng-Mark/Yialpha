@@ -22,6 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from yialpha.dataflows.quality import CoreSuccessesLike
 from yialpha.risk.cost_model import estimate_round_trip_cost
 from yialpha.risk.perp_ticket import perp_ticket_numbers
 from yialpha.risk.tradeability import (
@@ -186,7 +187,7 @@ def build_candidate_ticket(
     stop_loss: float | None,
     reference_price: float | None,
     quality_events: list[dict[str, Any]] | None = None,
-    core_successes: set[str] | None = None,
+    core_successes: CoreSuccessesLike | None = None,
     pm_fields: dict[str, Any] | None = None,
     atr: float | None = None,
     funding_rate_annualized: float | None = None,

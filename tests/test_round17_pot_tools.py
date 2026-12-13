@@ -1423,15 +1423,17 @@ class TestR17GlobalNewsTool:
         )
         assert routed == [(self._NEWS, ("2026-03-10", 3, 12), {})]
 
-    def test_r17_global_news_tool_passes_the_date_through_unchanged(self, routed):
+    def test_r17_global_news_tool_cuts_a_timestamp_to_its_date(self, routed):
         # No clamp in this wrapper, by design: both registered vendors clamp
-        # against the pinned analysis date and cut a timestamp form to its date
-        # head themselves. Pinned here so that adding one would be deliberate.
+        # against the pinned analysis date. Since 2026-12-13 the wrapper does
+        # reduce a date bound to its date head (and answers a date it cannot
+        # read instead of letting the vendor raise); pinned here so that a
+        # further change is deliberate.
         with pinned_analysis_date("2026-03-10"):
             news_data_tools.get_global_news.invoke(
                 {"curr_date": "2026-03-10 16:00:00", "look_back_days": 7, "limit": 5}
             )
-        assert routed == [(self._NEWS, ("2026-03-10 16:00:00", 7, 5), {})]
+        assert routed == [(self._NEWS, ("2026-03-10", 7, 5), {})]
 
     def test_r17_global_news_tool_reaches_the_first_vendor_of_the_news_chain(self, monkeypatch):
         seen: list[tuple[Any, ...]] = []

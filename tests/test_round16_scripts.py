@@ -231,7 +231,7 @@ def test_r16_analyze_window_per_day_failure_isolated_incremental_dump_exit_1(
     dump = out / "window_NVDA.json"
     seen: dict[str, list[str] | None] = {}
 
-    def fake_run_one(ticker, date, equity, risk):
+    def fake_run_one(ticker, date, equity, risk, asset_type="stock"):
         seen[date] = [r["date"] for r in json.loads(dump.read_text(encoding="utf-8"))] if dump.exists() else None
         if date == "2026-05-29":
             raise RuntimeError("LLM exploded")
@@ -266,7 +266,10 @@ def test_r16_analyze_window_per_day_failure_isolated_incremental_dump_exit_1(
 def test_r16_analyze_window_all_days_ok_exit_0_and_dump_content(aw, tmp_path, monkeypatch, capsys):
     """All-good run exits 0 and the dump holds exactly what run_one returned."""
     out = tmp_path / "out"
-    monkeypatch.setattr(aw, "run_one", lambda ticker, date, equity, risk: _ok_record(date, "Sell"))
+    monkeypatch.setattr(
+        aw, "run_one",
+        lambda ticker, date, equity, risk, asset_type="stock": _ok_record(date, "Sell"),
+    )
     _set_argv(monkeypatch, "--ticker", "MSFT", "--out", str(out), "--dates", "2026-05-14", "2026-06-10")
 
     rc = aw.main()
@@ -290,8 +293,8 @@ def test_r16_analyze_window_forwards_ticker_equity_and_risk_flag(aw, tmp_path, m
     aw_module = aw
     got: list[tuple] = []
 
-    def fake_run_one(ticker, date, equity, risk):
-        got.append((ticker, date, equity, risk))
+    def fake_run_one(ticker, date, equity, risk, asset_type="stock"):
+        got.append((ticker, date, equity, risk, asset_type))
         return _ok_record(date)
 
     monkeypatch.setattr(aw_module, "run_one", fake_run_one)
@@ -303,7 +306,54 @@ def test_r16_analyze_window_forwards_ticker_equity_and_risk_flag(aw, tmp_path, m
     rc = aw_module.main()
 
     assert rc == 0
-    assert got == [("NVDA", "2026-05-14", 250000.0, expected_risk)]
+    assert got == [("NVDA", "2026-05-14", 250000.0, expected_risk, "stock")]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("asset_type", ["stock", "crypto", "crypto_spot", "crypto_perp"])
+def test_r18_analyze_window_forwards_the_explicit_asset_type(aw, tmp_path, monkeypatch, asset_type):
+    """The track is passed through to run_one (and so to propagate()).
+
+    Until 2026-12-13 the script always took propagate()'s default ``stock``,
+    so a Binance perp such as NVDAUSDT went down the stock pipeline.
+    """
+    seen: list[str] = []
+
+    def fake_run_one(ticker, date, equity, risk, asset_type="stock"):
+        seen.append(asset_type)
+        return _ok_record(date)
+
+    monkeypatch.setattr(aw, "run_one", fake_run_one)
+    out = tmp_path / "out"
+    _set_argv(
+        monkeypatch, "--ticker", "NVDAUSDT", "--asset-type", asset_type,
+        "--out", str(out), "--dates", "2026-05-14",
+    )
+
+    rc = aw.main()
+
+    assert rc == 0
+    assert seen == [asset_type]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("asset_type", ["auto", "perp"])
+def test_r18_analyze_window_rejects_an_unknown_asset_type(aw, tmp_path, monkeypatch, asset_type):
+    """There is no ``auto`` here on purpose: it would read NVDAUSDT as a
+    Yahoo spot coin (the run_robust asset-type trap). argparse exits 2."""
+    calls: list[tuple] = []
+    monkeypatch.setattr(aw, "run_one", lambda *a, **k: calls.append((a, k)))
+    out = tmp_path / "out"
+    _set_argv(
+        monkeypatch, "--ticker", "NVDAUSDT", "--asset-type", asset_type, "--out", str(out),
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        aw.main()
+
+    assert excinfo.value.code == 2
+    assert calls == []
+    assert not out.exists()
 
 
 @pytest.mark.unit

@@ -917,7 +917,7 @@ class TestRound15VerifyHistoryCommand:
         monkeypatch.setattr(accuracy_mod, "verify_history", fake)
         result = runner.invoke(app, ["verify-history", "--holding-days", "5"])
         assert result.exit_code == 0, result.output
-        fake.assert_called_once_with(None, holding_days=5)
+        fake.assert_called_once_with(None, holding_days=5, include_degraded=False)
         assert "75.0%" in result.output
         assert "3/4" in result.output
         assert "10 scanned | 4 scored | 6 pending" in result.output

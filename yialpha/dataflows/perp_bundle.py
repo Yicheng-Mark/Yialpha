@@ -83,9 +83,13 @@ _LSR_WINDOW_DAYS = 9
 #: it must sit ABOVE the legitimate slow paths, which the old fixed 60s did
 #: not: with ``YIALPHA_BINANCE_PROACTIVE_BACKOFF`` every ``_http_get``'s
 #: limiter ``acquire()`` can sleep out a ~60s rolling weight window (prices
-#: issues >= 3 requests serially), and ``YIALPHA_BINANCE_HTTP_RETRIES >= 3``
-#: adds 2+4+8+16+32 = 62s of transport backoff — a legal slow leg read as
-#: TimeoutError -> core sentinel -> NO_TRADE. Raising it does not extend the
+#: issues >= 3 requests serially), and ``YIALPHA_BINANCE_HTTP_RETRIES`` adds
+#: both the backoff (2+4 s for the orchestrator's default of 2, +8 s for 3)
+#: and every failed attempt's own duration (up to the 10 s connect budget per
+#: blocking step, or the 30 s read) — a legal slow leg read as TimeoutError
+#: -> core sentinel -> NO_TRADE. A leg that crosses the threshold and finishes
+#: afterwards gets its real result back once the pool has joined (2026-12-13;
+#: the label used to be final). Raising it does not extend the
 #: worst-case wall clock (the join dominates). Fault-tolerant parse with the
 #: repo-wide ``0 = explicit
 #: off`` convention (``YIALPHA_LLM_TIMEOUT_S`` / ``YIALPHA_HTTP_TIMEOUT_S``
@@ -178,10 +182,11 @@ def _futures_data_start_ms(start_ms: int) -> int:
     the tool path's disclosed behaviour; a replay older than the retention
     window itself still degrades honestly ("no rows in window").
     """
-    from .binance import _FUTURES_DATA_RETENTION_DAYS, _now_ms
+    from .binance import _futures_retention_start_ms
 
-    retention_start = _now_ms() - _FUTURES_DATA_RETENTION_DAYS * 86_400_000
-    return max(start_ms, retention_start)
+    # One minute INSIDE the horizon: at the horizon itself the server says
+    # -1130 (live probes 2026-12-13), and "now - 30 d" is exactly there.
+    return max(start_ms, _futures_retention_start_ms())
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +782,17 @@ def _fetch_spot_basis(
 # ---------------------------------------------------------------------------
 
 
+#: Why the ADL leg is ``capability_absent`` on a deployment without keys.
+_ADL_KEYLESS_REASON = (
+    "a signed endpoint; no read-only BINANCE_API_KEY/BINANCE_API_SECRET is configured"
+)
+
+
+def _has_binance_operator_keys() -> bool:
+    """Both read-only Binance keys are configured (a signed endpoint can answer)."""
+    return bool(os.environ.get("BINANCE_API_KEY") and os.environ.get("BINANCE_API_SECRET"))
+
+
 def fetch_perp_market_bundle(symbol: str, end_date: str) -> dict[str, Any]:
     """Assemble the perp market bundle in one parallel pass.
 
@@ -806,14 +822,26 @@ def fetch_perp_market_bundle(symbol: str, end_date: str) -> dict[str, Any]:
             ("funding", lambda: _fetch_funding(symbol, end_date)),
             ("premium_snapshot", lambda: _fetch_premium_snapshot(symbol)),
             ("depth_bands", lambda: _fetch_depth_bands(symbol)),
-            ("adl", lambda: _fetch_adl(symbol)),
         ]
+        if _has_binance_operator_keys():
+            jobs.append(("adl", lambda: _fetch_adl(symbol)))
 
     bundle: dict[str, Any] = {
         "symbol": symbol,
         "as_of": end_date,
         "live_run": live,
     }
+    if live and not _has_binance_operator_keys():
+        # No keys is a deployment fact, not an outage: the signed endpoint can
+        # never answer, the same class of state as a tokenized perp's missing
+        # spot pair. Until 2026-12-13 the leg ran anyway, came back
+        # "unavailable", and put an optional sentinel on the ledger of every
+        # keyless live run — each then classified DEGRADED_AUXILIARY whatever
+        # the market data said, and a real ADL outage (keys present) was
+        # indistinguishable from "no keys".
+        bundle["adl"] = {
+            "status": STATUS_CAPABILITY_ABSENT, "reason": _ADL_KEYLESS_REASON,
+        }
     with ThreadPoolExecutor(max_workers=4) as pool:
         # submit_with_context copies this (parent) context into each worker:
         # get_config()'s transport flags / get_analysis_date() would otherwise
@@ -821,11 +849,29 @@ def fetch_perp_market_bundle(symbol: str, end_date: str) -> dict[str, Any]:
         # every sibling fan-out — fundamentals_bundle, analyst_fanout, news —
         # already follows).
         futures = {key: submit_with_context(pool, fn) for key, fn in jobs}
+        labelled_late: list[str] = []
         for key, future in futures.items():
             try:
                 # Labeling threshold only; the pool join below dominates the
                 # wall clock (see LEG_TIMEOUT_S).
                 bundle[key] = future.result(timeout=LEG_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001 — component isolation
+                bundle[key] = {
+                    "status": STATUS_UNAVAILABLE,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+                if isinstance(exc, TimeoutError) and not future.done():
+                    labelled_late.append(key)
+    # The pool has joined, so every leg has finished or raised. A leg that
+    # crossed the labeling threshold but finished afterwards hands over its
+    # real outcome: the label used to throw a late success away (a core price
+    # leg that answered at 333 s against the 300 s threshold was recorded
+    # "unavailable", and its sentinel judged the run DEGRADED).
+    for key in labelled_late:
+        future = futures[key]
+        if future.done() and not future.cancelled():
+            try:
+                bundle[key] = future.result()
             except Exception as exc:  # noqa: BLE001 — component isolation
                 bundle[key] = {
                     "status": STATUS_UNAVAILABLE,

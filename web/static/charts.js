@@ -439,7 +439,9 @@
         formatter: function (params) {
           var lines = params.map(function (p) {
             var label = (p.value == null) ? "—" : (RATING_ORDER[5 - p.value] || p.value);
-            return p.marker + " " + p.seriesName + ": " + label;
+            // The series name is a directory under the logs root: escape it
+            // like every other value that reaches this HTML tooltip.
+            return p.marker + " " + escapeHTML(p.seriesName) + ": " + label;
           });
           return params[0].axisValue + "<br/>" + lines.join("<br/>");
         }

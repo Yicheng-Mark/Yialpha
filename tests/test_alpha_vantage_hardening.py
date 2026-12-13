@@ -79,6 +79,53 @@ def test_invalid_key_not_mislabeled_as_rate_limit(monkeypatch):
         av._make_api_request("TIME_SERIES_DAILY", {"symbol": "AAPL"})
 
 
+_PREMIUM_NOTICE = (
+    '{"Information": "Thank you for using Alpha Vantage! This is a premium endpoint. '
+    'You may subscribe to any of the premium plans at https://www.alphavantage.co/premium/ '
+    'to instantly unlock all premium endpoints"}'
+)
+
+
+@pytest.mark.unit
+def test_premium_endpoint_is_a_plan_notice_not_a_rate_limit(monkeypatch):
+    # Seen on a free key, 2026-12-13, for TIME_SERIES_DAILY_ADJUSTED,
+    # NEWS_SENTIMENT and OVERVIEW (the indicator endpoints still answer).
+    # Nothing resets it, so "rate limit exceeded" sent the operator to wait.
+    # For the router it is "vendor unavailable", exactly like a missing key.
+    monkeypatch.setattr(av.requests, "get", _patched_get(_PREMIUM_NOTICE))
+    with pytest.raises(av.AlphaVantageNotEntitledError) as ei:
+        av._raw_api_request("TIME_SERIES_DAILY_ADJUSTED", {"symbol": "AAPL"})
+    assert isinstance(ei.value, av.VendorNotConfiguredError)
+    assert not isinstance(ei.value, av.VendorRateLimitError)
+    assert "not included in this API key's plan" in str(ei.value)
+    assert "premium endpoint" in str(ei.value)
+    assert "rate limit exceeded" not in str(ei.value)
+    # The cached entry point classifies the same way (same raw call inside).
+    monkeypatch.setattr(av.requests, "get", _patched_get(_PREMIUM_NOTICE))
+    with pytest.raises(av.AlphaVantageNotEntitledError):
+        av._make_api_request("NEWS_SENTIMENT", {"tickers": "MU"})
+
+
+@pytest.mark.unit
+def test_rate_limit_wording_still_wins_over_plan_notice(monkeypatch):
+    # A notice can carry both words; a real throttle stays a throttle.
+    body = '{"Information": "Your premium API key has exceeded its rate limit."}'
+    monkeypatch.setattr(av.requests, "get", _patched_get(body))
+    with pytest.raises(av.AlphaVantageRateLimitError):
+        av._raw_api_request("OVERVIEW", {"symbol": "AAPL"})
+
+
+@pytest.mark.unit
+def test_plan_notice_redacts_api_key(monkeypatch):
+    body = json.dumps({"Information": f"This is a premium endpoint. Key {_FAKE_KEY}."})
+    monkeypatch.setattr(av, "get_api_key", lambda: _FAKE_KEY)
+    monkeypatch.setattr(av.requests, "get", _patched_get(body))
+    with pytest.raises(av.AlphaVantageNotEntitledError) as ei:
+        av._raw_api_request("NEWS_SENTIMENT", {"tickers": "MU"})
+    assert _FAKE_KEY not in str(ei.value)
+    assert "[REDACTED]" in str(ei.value)
+
+
 @pytest.mark.unit
 def test_error_message_json_raises_no_market_data(monkeypatch):
     """AV's hard-failure body ({"Error Message": ...}, e.g. an invalid symbol)

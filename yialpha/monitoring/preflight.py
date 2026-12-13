@@ -1,14 +1,16 @@
 """Preflight health checks — one implementation, two renderers.
 
-The same five checks were previously duplicated: ``scripts/run_baseline.py``
+The same checks were previously duplicated: ``scripts/run_baseline.py``
 printed a Chinese stdout report and ``web/health.py`` carried a "faithful
 copy" returning structured JSON (scripts/ is not an importable package, so
 the web side could not import the script). This module is the single
 implementation returning structured data; both renderers format it.
 
 Checks: (1) Python deps incl. PySocks, (2) env/key presence, (3) proxy port
-reachable, (4) a real yfinance pull, (5) provider API probe (free GET
-.../models over the NO_PROXY direct route — zero LLM cost; DeepSeek keeps
+reachable, (3b) a proxy variable exported as an empty string — a row only
+when one is, (4) a real yfinance price pull, (4b) a yfinance news pull — a
+separate Yahoo endpoint, so a separate check, (5) provider API probe (free
+GET .../models over the NO_PROXY direct route — zero LLM cost; DeepSeek keeps
 its historical /v1/models branch, every other OpenAI-compatible provider
 probes its resolved base URL).
 
@@ -78,8 +80,18 @@ def _resolve_probe_base(provider: str) -> str:
     return spec.base_url or ""
 
 
+# The variables ``yialpha.dataflows.utils.proxy_map`` reads. The row below
+# judges exactly what that function acts on; the two lists move together.
+_PROXY_MAP_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+
+
 def run_health(ticker: str = "SPY") -> dict:
-    """Five preflight checks; returns ``{ok, checks: [{name, ok, hint}]}``."""
+    """Run the preflight checks; returns ``{ok, checks: [{name, ok, hint}]}``.
+
+    The web UI prints a check's ``hint`` whatever its colour, so a green
+    check carries text only when it is information (an HTTP status, why a
+    probe was vacuous) — never the advice for the red branch.
+    """
     checks: list[dict] = []
 
     def check(name: str, cond: bool, hint: str = "") -> None:
@@ -106,15 +118,21 @@ def run_health(ticker: str = "SPY") -> dict:
     key_env = get_api_key_env(provider) or f"{provider.upper()} API KEY"
     pool = api_key_pool(provider)
     key = os.environ.get(get_api_key_env(provider) or "", "")
+    # A hint is advice for the red branch. The web UI prints whatever text a
+    # check carries, green or red, so a passing check must not carry it: a
+    # green "DEEPSEEK_API_KEY set" next to ".env not loaded" reads as a
+    # failure (seen on a healthy install, 2026-12-13).
+    key_ok = bool(key) or (has_pool(provider) and bool(pool))
     check(
         f"{key_env} set",
-        bool(key) or (has_pool(provider) and bool(pool)),
-        ".env not loaded — start from the project root (dir with .env)",
+        key_ok,
+        "" if key_ok else ".env not loaded — start from the project root (dir with .env)",
     )
+    provider_set = bool(os.environ.get("YIALPHA_LLM_PROVIDER"))
     check(
         "YIALPHA_LLM_PROVIDER set",
-        bool(os.environ.get("YIALPHA_LLM_PROVIDER")),
-        ".env missing YIALPHA_LLM_PROVIDER",
+        provider_set,
+        "" if provider_set else ".env missing YIALPHA_LLM_PROVIDER",
     )
 
     # 3) proxy port reachable (TCP probe of the resolved proxy host:port —
@@ -126,19 +144,78 @@ def run_health(ticker: str = "SPY") -> dict:
     except OSError:
         check(f"proxy {host}:{port} reachable", False, "confirm V2Ray/Xray on that port")
 
-    # 4) yfinance real pull — the only check that proves proxy + data path
-    #    together end to end.
+    # 3b) proxy variables exported as EMPTY strings (round-18). python-dotenv
+    #     never overrides a variable that is already in the environment, even
+    #     with an empty value, so `.env` cannot repair this and the vendor
+    #     calls go direct. The row exists only in the suspicious state — a
+    #     blank variable while none is usable — so the healthy paths keep
+    #     their exact row list.
+    blank = [name for name in _PROXY_MAP_VARS if name in os.environ and not os.environ[name].strip()]
+    if blank and not any(os.environ.get(name, "").strip() for name in _PROXY_MAP_VARS):
+        check(
+            "proxy variables usable",
+            False,
+            "a proxy variable is exported as an empty string; .env cannot override it — "
+            "unset it or export a URL",
+        )
+
+    # 4) yfinance real pull — proves the proxy + data path end to end (the
+    #    news pull in 4b does the same for its own endpoint).
+    stock = None
     try:
         import yfinance as yf
 
-        df = yf.Ticker(ticker).history(period="5d", auto_adjust=True)
+        stock = yf.Ticker(ticker)
+        df = stock.history(period="5d", auto_adjust=True)
+        pulled = len(df) > 0
         check(
             f"yfinance pulled {ticker}",
-            len(df) > 0,
-            "proxy / PySocks / Yahoo rate-limit",
+            pulled,
+            "" if pulled else "proxy / PySocks / Yahoo rate-limit",
         )
     except Exception as e:  # noqa: BLE001 -- surface the raw failure for triage
         check(f"yfinance pulled {ticker}", False, repr(e)[:140])
+
+    # 4b) yfinance news — its own Yahoo endpoint, so its own check: prices can
+    #     answer while news is gone. News is a core, fail-closed category, so
+    #     with this endpoint dead every analysis stops at the news analyst —
+    #     which is what happened on 2026-11-29 with a yfinance release that
+    #     still posted to an endpoint Yahoo had retired (HTTP 404), while this
+    #     list read 10/10 because it only pulled prices. An empty list is
+    #     green only when the endpoint really answered with a story list:
+    #     yfinance hides a JSON decode error by default
+    #     (``yf.config.debug.hide_exceptions``) and returns ``[]``, so an HTML
+    #     error page — the retired-endpoint shape — read as green until
+    #     2026-12-13. The setting is off for this one call and restored after.
+    if stock is None:
+        check(
+            f"yfinance news for {ticker}", False,
+            "not probed: the yfinance ticker could not be created (see the price check)",
+        )
+    else:
+        debug = getattr(getattr(yf, "config", None), "debug", None)
+        hide_exceptions = getattr(debug, "hide_exceptions", None)
+        if debug is not None and hide_exceptions is not None:
+            debug.hide_exceptions = False
+        try:
+            stories = stock.get_news(count=1)
+            if not isinstance(stories, list):
+                raise TypeError(
+                    f"unexpected reply from Yahoo's news endpoint: {type(stories).__name__}"
+                )
+            check(f"yfinance news for {ticker}", True)
+        except Exception as e:  # noqa: BLE001 -- surface the raw failure for triage
+            # The hint is built here, in the red branch only: a green check
+            # carries no text derived from what the network returned.
+            check(
+                f"yfinance news for {ticker}",
+                False,
+                f"{repr(e)[:110]}; news is a core category — an analysis "
+                "would stop at the news analyst",
+            )
+        finally:
+            if debug is not None and hide_exceptions is not None:
+                debug.hide_exceptions = hide_exceptions
 
     # 5) Provider connectivity — free GET .../models, zero LLM
     #    (chat-completion) cost. DeepSeek keeps its historical /v1/models

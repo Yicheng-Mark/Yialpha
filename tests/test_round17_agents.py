@@ -1691,7 +1691,10 @@ def test_r17_positioning_outage_with_no_exception_skips_without_an_llm_call(
     bundle = pb.fetch_perp_market_bundle("BTCUSDT", _LIVE)
     statuses = {key: comp.get("status") for key, comp in bundle.items() if isinstance(comp, dict)}
     assert len(statuses) == 9
-    assert set(statuses.values()) == {pb.STATUS_UNAVAILABLE}
+    # No read-only keys in the test environment: the signed ADL leg is a
+    # capability this deployment lacks, not an outage (2026-12-13).
+    assert statuses["adl"] == pb.STATUS_CAPABILITY_ABSENT
+    assert {v for k, v in statuses.items() if k != "adl"} == {pb.STATUS_UNAVAILABLE}
     block = pb.render_positioning_block(bundle)
     assert block.startswith("### Perp Positioning Bundle — BTCUSDT")
     assert [line[:4] for line in block.splitlines()] == ["### ", "- **"]

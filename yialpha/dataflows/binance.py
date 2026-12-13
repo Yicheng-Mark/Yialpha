@@ -19,9 +19,11 @@ Design constraints:
   - Module import is side-effect free: no top-level ``requests.Session``, no
     env read, no network. The functions read ``HTTP_PROXY``/``HTTPS_PROXY`` at
     call time so they pick up the proxy injected by the run's ``.env``.
-  - ``timeout=(connect, read) = (5, 30)`` gives full control over the read
-    phase (this repo has a mid-response ``ssl.read`` hang precedent), with the
-    outer ``run_robust`` watchdog as the OS-level backstop.
+  - ``timeout=(connect, read) = (10, 30)``: the connect value bounds each
+    blocking step of setting a connection up (TCP, the proxy's CONNECT
+    reply, the TLS handshake), the read value bounds a stalled body (this
+    repo has a mid-response ``ssl.read`` hang precedent); the outer
+    ``run_robust`` watchdog is the OS-level backstop.
   - No new dependencies: plain ``requests`` + the already-present PySocks for
     the SOCKS5 proxy.
 """
@@ -43,7 +45,7 @@ import requests
 from .binance_http import get_shared_binance_session
 from .binance_rate_limiter import get_binance_weight_limiter
 from .config import get_config
-from .errors import NoMarketDataError, VendorRateLimitError
+from .errors import NoMarketDataError, VendorRateLimitError, VendorTransportError
 from .stockstats_utils import MAX_OHLCV_STALE_DAYS, _assert_ohlcv_not_stale
 from .symbol_utils import (
     _EQUITY_PERP_SEED_BASES,
@@ -55,10 +57,16 @@ from .utils import current_pit_end, is_historical_date, proxy_map
 logger = logging.getLogger(__name__)
 
 _FAPI_BASE = "https://fapi.binance.com"
-# connect, read — short connect, generous-but-bounded read so a stalled
-# mid-response cannot hang the ticker (mirrors the openai_client read-timeout
-# safety net; run_robust's watchdog is the OS-level floor).
-_TIMEOUT = (5, 30)
+# connect, read — generous-but-bounded read so a stalled mid-response cannot
+# hang the ticker (mirrors the openai_client read-timeout safety net;
+# run_robust's watchdog is the OS-level floor). The connect value bounds each
+# blocking step of the set-up (TCP, the proxy's CONNECT reply, the TLS
+# handshake). It was 5 s until 2026-12-13: behind a proxy that usually answers
+# in 0.45 s but took 3.4–4.6 s and sometimes over 5 s, one miss on a core leg
+# was enough to judge the whole analysis DEGRADED (7 of 9 attempts on
+# 2026-11-29). 10 s covers that tail; a dead proxy costs 10 s per failed call
+# instead of 5.
+_TIMEOUT = (10, 30)
 
 # fapi per-request caps. klines tops out at 1500, fundingRate at 1000; without
 # paging, a long range returns only the OLDEST page and silently drops the
@@ -104,6 +112,31 @@ def _now_ms() -> int:
 # mirrors that documented horizon; older windows degrade with a typed error
 # rather than silently receiving the newest (future-for-a-backtest) rows.
 _FUTURES_DATA_RETENTION_DAYS = 30
+#: How far INSIDE that horizon a clamped ``startTime`` is placed. The server
+#: rejects a startTime AT the horizon, to the millisecond: on 2026-12-13 six
+#: of six probes with ``startTime = now - 30 d`` answered HTTP 400 -1130 and
+#: one second inside it was accepted with the full 30 rows. The client's
+#: "now" is always a little behind the server's, so a clamp to exactly the
+#: horizon asks for a startTime the server has already aged out: every leg
+#: that clamped — the perp bundle's open interest on a live run, the
+#: long-short and taker tools at a 30-day look-back — failed intermittently.
+#: One minute covers any clock skew short of a broken clock and costs a
+#: minute of the oldest data.
+_FUTURES_DATA_RETENTION_SAFETY_MS = 60_000
+
+
+def _futures_retention_start_ms() -> int:
+    """The oldest ``startTime`` the ``/futures/data/*`` family answers right now.
+
+    One implementation of the retention clamp for the three places that
+    apply it (the tool layer's window, the derivatives-stress series and the
+    perp bundle); all three used to compute ``now - 30 d`` inline.
+    """
+    return (
+        _now_ms()
+        - _FUTURES_DATA_RETENTION_DAYS * 86_400_000
+        + _FUTURES_DATA_RETENTION_SAFETY_MS
+    )
 # Documented per-request ``limit`` ceiling for /futures/data/* endpoints.
 _FUTURES_DATA_LIMIT_CAP = 500
 # The same family also accepts a ``period`` granularity parameter (5m..1d).
@@ -334,13 +367,39 @@ def _do_request(url: str, params: dict, use_session: bool, headers: dict | None 
     """
     _validate_outbound_url(url)
     if use_session:
-        return get_shared_binance_session().get(
+        session = get_shared_binance_session()
+        # A one-shot ``requests.get`` never echoes a cookie back; the shared
+        # session would, from its second request on. Cleared per call so
+        # "changes nothing about what is sent" stays literally true.
+        cookies = getattr(session, "cookies", None)
+        if cookies is not None:
+            cookies.clear()
+        resp = session.get(
             url, params=params, proxies=proxy_map(), timeout=_TIMEOUT,
             headers=headers,
         )
-    return requests.get(
-        url, params=params, proxies=proxy_map(), timeout=_TIMEOUT, headers=headers,
-    )
+    else:
+        resp = requests.get(
+            url, params=params, proxies=proxy_map(), timeout=_TIMEOUT, headers=headers,
+        )
+    # Force the body here, inside the attempt: ``requests`` streams lazily, so
+    # a body cut mid-transfer (a klines page is up to 1500 rows) used to raise
+    # only when ``_http_get`` read ``resp.text`` — after the retry loop, on the
+    # first occurrence, with every retry still unspent.
+    getattr(resp, "content", None)
+    return resp
+
+
+#: Request failures that another attempt cannot change: a malformed URL, proxy
+#: URL or scheme, or a redirect loop. They are ``RequestException`` subclasses,
+#: so they used to be retried like a dropped connection.
+_NON_RETRIABLE_TRANSPORT = (
+    requests.exceptions.InvalidURL,
+    requests.exceptions.MissingSchema,
+    requests.exceptions.InvalidSchema,
+    requests.exceptions.InvalidProxyURL,
+    requests.exceptions.TooManyRedirects,
+)
 
 
 def _request_with_retry(do_request, max_retries: int, symbol_for_error: str, canonical: str):
@@ -350,21 +409,25 @@ def _request_with_retry(do_request, max_retries: int, symbol_for_error: str, can
     ``requests.RequestException`` (DNS / connection / TLS / timeout — the
     transport stack) AND on HTTP 5xx (server-side UNKNOWN, idempotent-safe for a
     read-only GET). 429/418 are NOT retried here — they stay on the reactive
-    ``VendorRateLimitError`` path so the router/vendor-chain handles them.
+    ``VendorRateLimitError`` path so the router/vendor-chain handles them, and
+    neither are the request failures listed in :data:`_NON_RETRIABLE_TRANSPORT`.
 
     Success path: a non-retriable status is returned on the first attempt, so
     output is byte-identical regardless of ``max_retries``. Failure path:
     ``max_retries == 0`` re-raises the raw transport exception (byte-equivalent
     to today); ``max_retries > 0`` exhausted raises
-    :class:`NoMarketDataError` so the routing layer degrades instead of crashing
-    the node (matches ``yf_retry``). A 5xx that exhausts retries is returned so
-    ``_http_get``'s existing non-200 → ``NoMarketDataError`` path fires (today's
-    behaviour).
+    :class:`~yialpha.dataflows.errors.VendorTransportError` carrying the last
+    attempt's exception and its message, so the routing layer degrades with the
+    cause intact instead of blaming the symbol. A 5xx that exhausts retries is
+    returned so ``_http_get``'s existing non-200 → ``NoMarketDataError`` path
+    fires (today's behaviour).
     """
     last_exc: BaseException | None = None
     for attempt in range(max_retries + 1):
         try:
             resp = do_request()
+        except _NON_RETRIABLE_TRANSPORT:
+            raise
         except requests.RequestException as exc:
             last_exc = exc
             resp = None
@@ -387,10 +450,15 @@ def _request_with_retry(do_request, max_retries: int, symbol_for_error: str, can
         if resp is not None:
             return resp  # 5xx exhausted → let _http_get's non-200 path run (today's behaviour)
         if max_retries > 0:
-            raise NoMarketDataError(
-                symbol_for_error, canonical,
-                f"Binance unreachable after {max_retries} retries "
-                f"({type(last_exc).__name__})",
+            # Not a NoMarketDataError: the request never completed, so
+            # nothing says the symbol has no data. The old wording ("Binance
+            # unreachable after N retries (ReadTimeout)") sent the router down
+            # its no-data branch: the analyst read "the symbol may be
+            # invalid, delisted" and the ledger lost the real cause.
+            raise VendorTransportError(
+                f"Binance unreachable for {symbol_for_error} after {max_retries} "
+                f"retr{'y' if max_retries == 1 else 'ies'} ({max_retries + 1} attempts); "
+                f"last attempt: {last_exc}"
             ) from last_exc
         assert last_exc is not None  # resp is None only when do_request() raised
         raise last_exc  # max_retries == 0: propagate raw, byte-equivalent to today
@@ -445,7 +513,8 @@ def _http_get(
     ``binance_http_keepalive`` reuses a process-wide ``requests.Session`` so the
     TLS/SOCKS5 connection is pooled across calls; ``binance_http_retries`` adds
     exponential backoff on transient transport errors (DNS/timeout/TLS) and 5xx
-    (mirrors ``yf_retry``; exhausted → ``NoMarketDataError``);
+    (mirrors ``yf_retry``; a spent budget → ``VendorTransportError`` with the
+    last attempt's cause, a 5xx that stays 5xx → ``NoMarketDataError``);
     ``binance_honor_retry_after`` sleeps the server's ``Retry-After`` window
     before raising on 429/418. None change the successful-response bytes.
     """
@@ -508,11 +577,24 @@ def _http_get(
         # Non-throttle error: treat as no-data for this symbol/params so the
         # router emits a clear unavailable signal rather than crashing.
         snippet = (resp.text or "").strip()[:200]
-        raise NoMarketDataError(
+        err = NoMarketDataError(
             symbol_for_error,
             canonical,
             f"Binance HTTP {resp.status_code}: {snippet}",
         )
+        # Binance rejects some pairs with an error status AND a JSON error
+        # body — /futures/data/basis for a tokenized-stock perp answers HTTP
+        # 400 {"code":-4104,"msg":"Invalid contract type."} (text/plain, even).
+        # The code used to be attached only to an in-200 body, so that case
+        # reached the analyst as the bare "Binance HTTP 400: {…}" that the
+        # endpoint wrappers exist to translate.
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and body.get("code") not in (None, 200):
+            err.vendor_code = body["code"]  # API-level rejection marker
+        raise err
 
     body = (resp.text or "").strip()
     if not body:
@@ -981,7 +1063,10 @@ def get_binance_open_interest(
                         "openInterestValue": None,
                     }
                 )
-        except (NoMarketDataError, VendorRateLimitError, requests.RequestException) as exc:
+        except (
+            NoMarketDataError, VendorRateLimitError, VendorTransportError,
+            requests.RequestException,
+        ) as exc:
             # History is the analytically useful part; a missing live snapshot is
             # logged but does not fail the call (the series still carries value).
             # The header notes it so a missing "latest" row reads as "fetch
@@ -1173,7 +1258,7 @@ def _futures_data_window(
     # start_date, or the >500-row end-anchor above putting it ~500 days
     # back) serves the retained days with a disclosure instead of degrading
     # the whole call to a sentinel.
-    retention_start_ms = _now_ms() - _FUTURES_DATA_RETENTION_DAYS * 86_400_000
+    retention_start_ms = _futures_retention_start_ms()
     if start_ms < retention_start_ms:
         clamped_start = datetime.fromtimestamp(retention_start_ms / 1000, tz=UTC)
         dropped_retention = max(0, (clamped_start.date() - start_dt.date()).days)
@@ -1266,7 +1351,8 @@ def get_binance_long_short_ratio(
                 params["limit"] = limit
             rows = _http_get(path, params, symbol, canonical)
         except (
-            NoMarketDataError, VendorRateLimitError, requests.RequestException,
+            NoMarketDataError, VendorRateLimitError, VendorTransportError,
+            requests.RequestException,
         ) as exc:
             # One series 429'd or is unsupported for this contract — log and keep
             # the others rather than failing the whole call. The header notes
@@ -1444,8 +1530,9 @@ def get_binance_basis(
     basisRate``.
 
     Note: newer TRADIFI perps (e.g. stock-perps like AAPLUSDT/MUUSDT) are
-    unsupported by this endpoint — Binance answers with an in-200 error body
-    (e.g. code -4104), re-raised here as ``NoMarketDataError`` leading with
+    unsupported by this endpoint — Binance answers with an error body
+    carrying code -4104 (HTTP 400 as seen live on 2026-12-13; the in-200
+    form is covered too), re-raised here as ``NoMarketDataError`` leading with
     the structural fact ("no basis data for this symbol") instead of the bare
     vendor code, so the router degrades to a sentinel and the analyst notes
     "basis unavailable" rather than seeing a cryptic API error. Major crypto
@@ -2357,9 +2444,7 @@ def derivatives_stress_series(
     # midnight it lies in the FUTURE, and rows past the analysis date must
     # never be requested.
     data_end_ms = min(end_ms, _now_ms())
-    data_start_ms = max(
-        start_ms, _now_ms() - _FUTURES_DATA_RETENTION_DAYS * 86_400_000
-    )
+    data_start_ms = max(start_ms, _futures_retention_start_ms())
 
     def _trim_to_end(rows: object, bound_ms: int) -> list:
         # Round-7: belt-and-suspenders endTime trim, same defence the four

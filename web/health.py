@@ -1,6 +1,6 @@
 """Health endpoint backend — thin alias for the shared preflight.
 
-The five checks live in :mod:`yialpha.monitoring.preflight` (single
+The six checks live in :mod:`yialpha.monitoring.preflight` (single
 implementation shared with ``scripts/run_baseline.py``). This module kept
 for import stability; register the endpoint as a sync ``def`` so Starlette
 runs it in a threadpool (the yfinance and DeepSeek probes block for seconds).

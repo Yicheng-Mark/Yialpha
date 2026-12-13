@@ -508,7 +508,7 @@ def test_factor_alpha_annualizes_on_joined_calendar():
 # 5. web entrance: venue-canonical symbol for explicit crypto submissions
 # --------------------------------------------------------------------------- #
 @pytest.mark.unit
-def test_web_analyze_perp_submission_files_contract_symbol(monkeypatch):
+def test_web_analyze_perp_submission_files_contract_symbol(monkeypatch, logs_root):
     """A web-submitted BTCUSDT perp run must spawn run_robust with the
     CONTRACT symbol — the Yahoo twin (BTC-USD) split the same contract into
     two ledger identities across entrances."""
@@ -531,6 +531,9 @@ def test_web_analyze_perp_submission_files_contract_symbol(monkeypatch):
 
         def get(self, task_id):
             return _FakeState()
+
+        def set_orphan_runs(self, held):
+            self.orphan_runs = dict(held)
 
     async def _fake_spawn(ticker, date, asset_type, language="en"):
         spawned.update(

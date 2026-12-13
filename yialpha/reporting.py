@@ -9,6 +9,7 @@ run produces the same on-disk report tree a CLI run does.
 from datetime import datetime
 from pathlib import Path
 
+from yialpha.dataflows import quality as quality_module
 from yialpha.dataflows.utils import atomic_write_text
 
 
@@ -46,7 +47,13 @@ def _render_data_quality(quality: dict) -> str:
     core = int(quality.get("core_sentinel_count") or 0)
     optional = int(quality.get("optional_sentinel_count") or 0)
     stale = int(quality.get("stale_cache_count") or 0)
-    if not (core or optional or stale):
+    # Counted from the events, not read from a field: state logs written
+    # before the kind existed carry the events but no source_limit_count.
+    limited = sum(
+        1 for e in quality.get("sentinels") or []
+        if e.get("kind") == quality_module.KIND_SOURCE_LIMIT
+    )
+    if not (core or optional or stale or limited):
         return ""
     lines = []
     if core:
@@ -64,6 +71,13 @@ def _render_data_quality(quality: dict) -> str:
         lines.append(
             f"Note: {optional} optional enrichment categor"
             f"{'y' if optional == 1 else 'ies'} unavailable (analysis proceeded without it)."
+        )
+    if limited:
+        lines.append(
+            f"Note: {limited} data request"
+            f"{'s' if limited != 1 else ''} asked for a window the source cannot look back "
+            "into (a news feed that only carries the most recent stories, asked for a past "
+            "date); the analysis proceeded without it."
         )
     for e in quality.get("sentinels") or []:
         lines.append(f"- `{e.get('method')}` ({e.get('kind')}): {e.get('detail')}")

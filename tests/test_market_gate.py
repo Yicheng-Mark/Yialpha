@@ -134,12 +134,19 @@ def test_prepare_batch_run_accepts_crypto_batch():
 # --- propagate() backstop -----------------------------------------------------
 
 @pytest.mark.unit
-def test_propagate_rejects_unsupported_market_before_any_work():
+def test_propagate_rejects_unsupported_market_before_any_work(tmp_path):
     """The graph-level backstop: a non-US ticker raises before any
     analyst/LLM/vendor work — no network, no graph kickoff."""
+    from yialpha.default_config import DEFAULT_CONFIG
     from yialpha.graph.trading_graph import YiAlphaGraph
 
-    graph = YiAlphaGraph(debug=True)
+    # The default config with its two directories under tmp_path: __init__
+    # creates both, and the defaults are the developer's real ~/.yialpha.
+    config = dict(DEFAULT_CONFIG)
+    config["data_cache_dir"] = str(tmp_path / "cache")
+    config["results_dir"] = str(tmp_path / "results")
+
+    graph = YiAlphaGraph(debug=True, config=config)
     with pytest.raises(UnsupportedMarketError):
         graph.propagate("0700.HK", "2026-06-30")
 
@@ -147,7 +154,7 @@ def test_propagate_rejects_unsupported_market_before_any_work():
 # --- web fast-400 --------------------------------------------------------------
 
 @pytest.mark.unit
-def test_web_analyze_rejects_unsupported_market():
+def test_web_analyze_rejects_unsupported_market(logs_root):
     from fastapi.testclient import TestClient
 
     from web.app import app

@@ -972,15 +972,15 @@ class TestAccuracyReport:
         assert report["hold_mean_return"] == pytest.approx(0.07) and report["hold_n"] == 1
         assert report["by_rating"]["Buy"] == {
             "n": 2, "mean_return": pytest.approx(0.03), "directional_n": 2, "hits": 1,
-            "hit_rate": 0.5,
+            "hit_rate": 0.5, "excluded_degraded": 0,
         }
         assert report["by_rating"]["Sell"] == {
             "n": 2, "mean_return": pytest.approx(-0.005), "directional_n": 2, "hits": 1,
-            "hit_rate": 0.5,
+            "hit_rate": 0.5, "excluded_degraded": 0,
         }
         assert report["by_rating"]["Hold"] == {
             "n": 1, "mean_return": pytest.approx(0.07), "directional_n": 0, "hits": 0,
-            "hit_rate": None,
+            "hit_rate": None, "excluded_degraded": 0,
         }
         rows = {r["trade_date"]: r for r in report["records"]}
         assert (rows["2026-01-01"]["outcome"], rows["2026-01-01"]["forward_return"]) == (
@@ -1202,7 +1202,13 @@ class TestSerializedRun:
         key = json.dumps(["BRK.B", "2026-01-05"], ensure_ascii=True, separators=(",", ":"))
         digest = hashlib.sha256(key.encode()).hexdigest()[:24]
         name = f"BRK.B-{digest}.lock"
-        assert held == {"stock": [[name], [name]], "perp": [[name], [name]]}
+        # Round-18: while held, the holder records itself next to the lock file
+        # (``<name>.holder``); both are keyed by the ticker and date only.
+        holder = f"BRK.B-{digest}.holder"
+        assert held == {
+            "stock": [[holder, name], [holder, name]],
+            "perp": [[holder, name], [holder, name]],
+        }
 
     def test_r17_serialized_run_rejects_a_ticker_that_cannot_be_a_file_name(self, tmp_path):
         with (

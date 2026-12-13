@@ -112,7 +112,7 @@ complete_report.md           ← 汇总报告；数据质量降级时顶部有 "
    ← 机器可读全状态（证据、data_quality、price_at_decision、节点级遥测）；Web 历史页读取此文件
 ```
 
-> **数据质量随报告一起交付——数据真空则默认拒绝运行。** 数据源在每次运行中记录降级哨兵（`no_data` / `core_error` / `optional_unavailable` / `stale_cache`）并汇入 `data_quality` 区块；核心数据缺失的运行会在报告横幅与 Web UI 中标记 `DEGRADED`。核心数据调用**全部失败**的运行（"数据真空 HOLD"）默认在 trader 节点前被拒绝（`data_vacuum_policy=reject`，抛类型化 `DataVacuumError`；设 `warn` 或 `run_robust --allow-degraded` 可保留降级报告）。四个核心类目走供应商回退链（`yfinance → alpha_vantage`，基本面再加 `sec_edgar`），单供应商故障只会降级而不会真空。Market Analyst 引用的精确价格与指标值必须来自已校验的市场数据快照，每个数值论断都有可核查的来源。
+> **数据质量随报告一起交付——数据真空则默认拒绝运行。** 数据源在每次运行中记录降级哨兵（`no_data` / `core_error` / `optional_unavailable` / `stale_cache`）并汇入 `data_quality` 区块，另有 `source_limit`——vendor 应答了但它的源回看不了那么远（Yahoo 的新闻只覆盖最近一两天），会列出并披露，不计为核心类目缺失；核心数据缺失的运行会在报告横幅与 Web UI 中标记 `DEGRADED`。核心数据调用**全部失败**的运行（"数据真空 HOLD"）默认在 trader 节点前被拒绝（`data_vacuum_policy=reject`，抛类型化 `DataVacuumError`；设 `warn` 或 `run_robust --allow-degraded` 可保留降级报告）。四个核心类目走供应商回退链（`yfinance → alpha_vantage`，基本面再加 `sec_edgar`），单供应商故障只会降级而不会真空。Market Analyst 引用的精确价格与指标值必须来自已校验的市场数据快照，每个数值论断都有可核查的来源。
 
 运行结束后有两个可选闭环：因果记忆日志（`memory_enabled`，默认关闭——见[持久化与恢复](#持久化与恢复)）用已实现收益回溯过往同标的决策、把教训注入下一次运行；离线自我改进链（IC 剪枝 → 配置快照 → 验证闸门——见[回测与验证闸门](#回测与验证闸门)）。
 
@@ -458,7 +458,7 @@ python scripts/run_baseline.py --full --tickers AAPL NVDA --runs 2
 │   ├── batch/                # 多 ticker 并发 runner + filelock
 │   ├── monitoring/           # dashboard（HTML 仪表盘）
 │   ├── llm_clients/          # 多 LLM 提供商适配 + 限流器 + 共享 httpx
-│   ├── cli/                  # CLI：analyze / batch / verify-history / scoreboard / memory-resolve / config-check / snapshot / ic-cycle
+│   ├── cli/                  # CLI：analyze / batch / verify-history / scoreboard / memory-resolve / config-check / snapshot / ic-cycle / ledger-compact
 │   ├── default_config.py     # 配置 + env 映射
 │   ├── accuracy.py           # 评级↔结果验证（verify-history）
 │   ├── tickets.py            # ExecutionTicket：跨阶段的唯一交易对象

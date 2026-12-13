@@ -16,7 +16,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from web import app as app_module, runner, store
+from web import app as app_module, runner
 from web.app import app
 
 # --------------------------------------------------------------------------- #
@@ -24,12 +24,8 @@ from web.app import app
 # --------------------------------------------------------------------------- #
 
 
-@pytest.fixture
-def logs_root(monkeypatch, tmp_path):
-    """Point the store at an empty per-test logs root (never ~/.yialpha)."""
-    root = tmp_path / "logs"
-    monkeypatch.setattr(store, "LOGS_ROOT", root)
-    return root
+# ``logs_root`` comes from conftest: the store AND the app's /reports mount,
+# pointed at a per-test directory (never ~/.yialpha).
 
 
 @pytest.fixture
@@ -568,7 +564,10 @@ def test_r16_app_analyze_simple_content_types_are_not_parsed_as_json(client, mon
         pytest.param("BTC/USDT", "crypto_spot", "en", "BTCUSDT", id="ccxt-pair-form"),
         pytest.param("btc:usdc", "crypto_perp", "en", "BTCUSDT", id="tradingview-form"),
         pytest.param("btc-usdt", "crypto", "en", "BTC-USD", id="umbrella-crypto-uses-yahoo-form"),
-        pytest.param("1000PEPEUSDT", "auto", "en", "1000PEPEUSDT", id="unlisted-alt-stays-compact"),
+        # round-18: under ``auto`` this symbol is a 400 — the endpoint cannot pick
+        # the Binance venue for it (tests/test_round18_web.py). The venue
+        # normaliser must still leave an unlisted alt's compact symbol untouched.
+        pytest.param("1000PEPEUSDT", "crypto_perp", "en", "1000PEPEUSDT", id="unlisted-alt-stays-compact"),
     ],
 )
 def test_r16_app_analyze_accepted_request_spawns_canonical_symbol(
@@ -774,7 +773,9 @@ def test_r16_runner_spawn_reserves_slot_before_launch_and_watcher_releases_it(mo
 
 
 @pytest.mark.unit
-def test_r16_runner_log_tail_keeps_last_n_lines_and_replaces_bad_bytes(monkeypatch, launch):
+def test_r16_runner_log_tail_keeps_last_n_lines_and_replaces_bad_bytes(
+    monkeypatch, launch, logs_root
+):
     """The log-tail view is bounded at ``_LOG_TAIL_MAX`` newest lines and a
     non-UTF-8 byte sequence decodes with U+FFFD instead of killing the watcher."""
     registry = _fresh_registry(monkeypatch)
@@ -807,7 +808,12 @@ def test_r16_runner_nonzero_exit_is_error_without_report_lookup(monkeypatch, lau
     task_id = _drive(lambda: runner.spawn("AAPL", _RUN_DATE, "stock"))
     state = registry.get(task_id)
     assert state.status == "error"
-    assert state.error == f"run_robust exited {rc}"
+    # round-18: a failed run carries its last output line after the code; a
+    # usage error (rc 2) keeps the bare code.
+    expected = f"run_robust exited {rc}"
+    if rc != 2:
+        expected += ": [AAPL] attempt 1/3"
+    assert state.error == expected
     assert state.report_dir is None
     assert (state.attempt, state.max_attempts) == (1, 3)
     assert state.finished_at is not None
@@ -966,7 +972,9 @@ def test_r16_runner_build_cmd_keeps_each_value_in_its_own_argv_slot(asset_type, 
 @pytest.mark.parametrize(
     ("language", "expected"), [("en", "English"), ("zh", "Chinese"), ("zz", "English")]
 )
-def test_r16_runner_language_routes_through_env_not_argv(monkeypatch, launch, language, expected):
+def test_r16_runner_language_routes_through_env_not_argv(
+    monkeypatch, launch, logs_root, language, expected
+):
     """The UI language reaches the child only as ``YIALPHA_OUTPUT_LANGUAGE``
     (argv untouched) and an unknown code falls back to English."""
     registry = _fresh_registry(monkeypatch)

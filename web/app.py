@@ -51,6 +51,7 @@ from fastapi.responses import (  # noqa: E402
 )
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
+from starlette.concurrency import run_in_threadpool  # noqa: E402
 
 from web import health, runner, store  # noqa: E402
 from yialpha.cli.utils import (  # noqa: E402
@@ -93,15 +94,26 @@ async def _lifespan(_app: FastAPI):
     On startup, clear any stale busy slot left by a previous process that
     crashed mid-analysis. Fail-closed: we do NOT reattach to or trust an
     orphaned ``run_robust`` subprocess — its PID is lost with the old process.
-    The orphan writes its result to disk and exits naturally; the freed slot
-    makes the UI usable again immediately.
+    The orphan writes its result to disk and exits naturally.
+
+    It is not forgotten either (round-18): BEFORE the reset the batch
+    runner's run locks are probed. One that cannot be acquired with a zero
+    timeout belongs to an analysis another process is still running — the one
+    the previous server process started. The registry keeps those as orphan
+    runs and ``POST /api/analyze`` answers 409 for that same ticker + date
+    until the lock frees (another ticker or date is not held back); each
+    submit re-probes (``runner.refresh_orphan_runs``). Freeing the slot
+    blindly started the SAME ticker + date a second time: two orchestrators
+    ran, and billed, one analysis.
     """
     # Create the /reports mount root at startup (not import) so importing this
     # module — e.g. from the test suite — has no filesystem side effect. The
     # mount below skips StaticFiles' existence check until first request, by
     # which point this has run (run_robust also creates the dir lazily).
     store.REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
+    orphans = runner.refresh_orphan_runs()
     runner.registry.reset()
+    runner.registry.set_orphan_runs(orphans)
     yield
 
 
@@ -135,6 +147,23 @@ def _with_security_headers(response):
 async def add_security_headers(request, call_next):
     """Apply defense-in-depth browser restrictions to every response."""
     return _with_security_headers(await call_next(request))
+
+
+@app.exception_handler(Exception)
+async def _server_error_with_security_headers(_request, _exc):
+    """A 500 carries the same restrictions as every other response (round-18).
+
+    ``add_security_headers`` is a user middleware, so it sits INSIDE
+    ``ServerErrorMiddleware``: the plain-text 500 that middleware builds for
+    an unhandled exception never passed through it and was the one response
+    without CSP / nosniff / Referrer-Policy. A handler registered for
+    ``Exception`` is handed to ``ServerErrorMiddleware`` (the outermost
+    layer) and so has to stamp the headers itself. The exception itself is
+    logged by the server and never reflected to the browser.
+    """
+    return _with_security_headers(
+        JSONResponse(status_code=500, content={"detail": "internal server error"})
+    )
 
 
 # Hostnames the loopback-bound server trusts in the ``Host`` header. The
@@ -270,6 +299,30 @@ def _validate_date(date: str) -> str:
     return date
 
 
+_VENUE_QUOTE_SUFFIXES = ("USDT", "USDC")
+
+
+def _is_venue_contract_symbol(ticker: str) -> bool:
+    """A Binance contract symbol in compact form: dashes removed, it ends in
+    USDT/USDC (``NVDAUSDT``, ``PEPE-USDC``) — the undashed test
+    ``cli.utils.detect_asset_type`` applies to classify a symbol as crypto.
+    The Yahoo spot spellings (``BTC-USD``, ``BTCUSD``) end in USD and stay
+    allowed.
+    """
+    return ticker.replace("-", "").endswith(_VENUE_QUOTE_SUFFIXES)
+
+
+def _orphan_note(orphans: dict[str, str | None]) -> str:
+    """What runs in another process, for the 404 of a task this process never
+    knew (the tab of a run the previous server process started)."""
+    tickers = sorted({name for name in orphans.values() if name})
+    if not tickers:
+        return "an analysis started in another process is still running"
+    if len(tickers) == 1:
+        return f"an analysis of {tickers[0]} started in another process is still running"
+    return f"analyses of {', '.join(tickers)} started in another process are still running"
+
+
 class AnalyzeReq(BaseModel):
     ticker: str
     date: str
@@ -383,6 +436,9 @@ def api_positions():
 def api_health():
     # sync def → Starlette threadpools it; the yfinance/DeepSeek probes block
     # for seconds and must not stall the event loop driving the analysis watcher.
+    # The probes read os.environ: apply the operator's later .env edits first,
+    # so the page judges the configuration the next run would be spawned with.
+    runner.refresh_env_from_dotenv()
     return health.run_health()
 
 
@@ -459,10 +515,50 @@ async def api_analyze(req: AnalyzeReq):
     except UnsupportedMarketError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
+    # round-18: under ``auto`` a Binance contract symbol reaches the child
+    # without --asset-type and detect_asset_type resolves it to the LEGACY
+    # crypto track — a tokenized-stock perpetual then runs against Yahoo and
+    # is judged DEGRADED after three full attempts, with no cancel. ``auto``
+    # cannot pick between the two Binance venues: make the user.
+    if req.asset_type == "auto" and _is_venue_contract_symbol(ticker):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "auto cannot choose between the Binance perpetual and the Binance "
+                f"spot track for {ticker} — pass crypto_perp or crypto_spot"
+            ),
+        )
+
     if runner.registry.is_busy():
         raise HTTPException(status_code=409, detail="an analysis is already running")
-
-    task_id = await runner.spawn(ticker, req.date, req.asset_type, req.language)
+    # Re-probe the batch run locks on every submit (threadpool: the probe is
+    # synchronous file-lock work and must not stall the watcher's event loop).
+    orphans = await run_in_threadpool(runner.refresh_orphan_runs)
+    # Nothing may await between the busy check and spawn()'s reservation of
+    # the single slot (spawn reserves before its own first await), so the
+    # check is repeated after the probe: a submit that finishes its probe
+    # while another one launched a child must still answer 409.
+    if runner.registry.is_busy():
+        raise HTTPException(status_code=409, detail="an analysis is already running")
+    # Only THIS run is refused — the one whose lock name is held. Another
+    # ticker, or the same ticker on another date, runs next to it, as a
+    # terminal run and a web run always could.
+    stem = runner.run_lock_stem(ticker, req.date)
+    if stem is not None and stem in orphans:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"an analysis of {ticker} for {req.date} is already running in "
+                "another process — wait for it to finish"
+            ),
+        )
+    try:
+        task_id = await runner.spawn(ticker, req.date, req.asset_type, req.language)
+    except Exception as exc:
+        # The launch failed before any child existed; spawn() rolled its
+        # reservation back, so the slot is free. The browser gets the reason
+        # as JSON (round-18: it used to be a bare text/plain 500).
+        raise HTTPException(status_code=500, detail=str(exc)) from None
     st = runner.registry.get(task_id)
     if st is None:
         # spawn() registered the task; this is unreachable in practice but
@@ -475,7 +571,15 @@ async def api_analyze(req: AnalyzeReq):
 async def api_task(task_id: str):
     st = runner.registry.get(task_id)
     if st is None:
-        raise HTTPException(status_code=404, detail="unknown task")
+        # round-18: the tab of a run the previous server process started
+        # polls an id this process never knew. Re-probe here (the only status
+        # request whose answer depends on it): while that run is still in
+        # flight the 404 says so instead of a bare "unknown task".
+        orphans = await run_in_threadpool(runner.refresh_orphan_runs)
+        detail = "unknown task"
+        if orphans:
+            detail = f"unknown task: {_orphan_note(orphans)}"
+        raise HTTPException(status_code=404, detail=detail)
     now = st.finished_at if st.finished_at is not None else time.time()
     return {
         "status": st.status,

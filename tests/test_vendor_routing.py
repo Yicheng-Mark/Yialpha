@@ -182,6 +182,31 @@ class VendorRoutingTests(unittest.TestCase):
                 self.assertRaises(ValueError):
             interface.route_to_vendor("get_stock_data", "AAPL", "2026-01-01", "2026-01-10")
 
+    def test_plan_notice_moves_on_and_surfaces_as_plan_notice(self):
+        # Alpha Vantage's "premium endpoint" answer on a free key: the router
+        # must try the next vendor (it is "vendor unavailable", not a throttle
+        # worth waiting out), and when nobody else can serve the call the
+        # error that reaches the ledger and the log must name the plan, not a
+        # rate limit (until 2026-12-13 it read "rate limit exceeded").
+        from yialpha.dataflows.alpha_vantage_common import AlphaVantageNotEntitledError
+
+        notice = AlphaVantageNotEntitledError(
+            "Alpha Vantage endpoint not included in this API key's plan: premium endpoint"
+        )
+        set_config({"data_vendors": {"core_stock_apis": "alpha_vantage,yfinance"}})
+        healthy = mock.Mock(side_effect=_returns("YF_DATA"))
+        with self._route({"alpha_vantage": _raises(notice), "yfinance": healthy}):
+            result = interface.route_to_vendor("get_stock_data", "AAPL", "2026-01-01", "2026-01-10")
+        self.assertEqual(result, "YF_DATA")
+        healthy.assert_called_once()
+
+        set_config({"data_vendors": {"core_stock_apis": "alpha_vantage,yfinance"}})
+        with self._route({"alpha_vantage": _raises(notice), "yfinance": _raises(ValueError("boom"))}), \
+                self.assertRaises(AlphaVantageNotEntitledError) as caught:
+            interface.route_to_vendor("get_stock_data", "AAPL", "2026-01-01", "2026-01-10")
+        self.assertNotIn("rate limit exceeded", str(caught.exception))
+        self.assertIn("not included in this API key's plan", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

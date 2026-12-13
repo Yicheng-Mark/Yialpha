@@ -51,6 +51,7 @@ from yialpha.logging_config import setup_logging  # noqa: E402
 setup_logging()
 
 from yialpha.batch.runner import BatchRunner  # noqa: E402
+from yialpha.cli.utils import FUTURE_DATE_POLICY, is_future_analysis_date  # noqa: E402
 
 
 def _parse_args() -> argparse.Namespace:
@@ -75,7 +76,14 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument("--no-progress", action="store_true", help="关闭进度条")
     p.add_argument("--out", default=None, help="覆盖 results_dir")
-    return p.parse_args()
+    args = p.parse_args()
+    # Round-18: a date after today is refused here, before the runner (and any
+    # graph) is built. The web endpoint refuses it with the same words
+    # (web/app.py, ``api_analyze``); the format check stays in
+    # prepare_batch_run, the single source this script shares with `yialpha batch`.
+    if is_future_analysis_date(args.date):
+        p.error(f"--date {args.date}: {FUTURE_DATE_POLICY}")
+    return args
 
 
 def main() -> int:

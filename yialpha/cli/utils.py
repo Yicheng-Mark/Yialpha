@@ -67,6 +67,49 @@ def is_canonical_ymd(value: str) -> bool:
         return False
 
 
+#: One wording for the future-date rejection, shared by every entry point so
+#: it cannot drift (the web endpoint's 400 detail reads the same).
+FUTURE_DATE_POLICY = "analysis date cannot be in the future"
+
+
+def _local_today():
+    """Today on the host's LOCAL calendar — the clock the future-date guard reads.
+
+    Deliberately not the product's UTC clock (``stockstats_utils._utc_today``):
+    the guard checks a date a human typed, against the same calendar the
+    prompts offer as their default (``datetime.now().strftime("%Y-%m-%d")``),
+    and the web endpoint's rule reads this clock too (``web/app.py``,
+    ``api_analyze``: ``analysis_date > datetime.now().date()``). A UTC clock
+    would refuse the local-today default between local 00:00 and 08:00 on a
+    UTC+8 host. Tests freeze the clock by replacing this function.
+    """
+    from datetime import datetime
+
+    return datetime.now().date()
+
+
+def is_future_analysis_date(value: str, today=None) -> bool:
+    """Whether a canonical ``YYYY-MM-DD`` is later than today (local calendar).
+
+    Mirrors the web ``/api/analyze`` rule exactly (``web/app.py``:
+    ``date.fromisoformat(req.date) > datetime.now().date()`` → "analysis date
+    cannot be in the future") and the interactive prompt's. The batch
+    frontends used to accept such a date and pay for the analysts on every
+    attempt before the price staleness guard turned each price call into a
+    core no-data sentinel. A value that is not a canonical date is not
+    "future" here — its format is :func:`is_canonical_ymd`'s business, so the
+    caller's format error keeps firing first.
+    """
+    from datetime import date, datetime
+
+    if not is_canonical_ymd(value):
+        return False
+    current = _local_today() if today is None else today
+    if isinstance(current, datetime):
+        current = current.date()
+    return date.fromisoformat(value) > current
+
+
 def _ticker_prompt_error(value: str) -> str | None:
     """Validation message for the ticker prompt, or None when acceptable.
 

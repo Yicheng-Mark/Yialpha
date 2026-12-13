@@ -7,7 +7,11 @@ these (or a thin vendor-named subclass) and needs no new ``except`` clause.
 
     VendorError
     ├── NoMarketDataError          no usable rows (empty result OR stale data)
+    │   └── SourceWindowUnavailableError   the vendor's feed cannot reach the
+    │                                      window (a latest-N feed, a past date)
     ├── VendorRateLimitError       transient throttle -> skip to next vendor
+    ├── VendorTransportError       could not reach the vendor, retries spent
+    │                              -> the chain's error, with its cause intact
     └── VendorNotConfiguredError   missing API key/config -> vendor unavailable
 
 The number of types is the number of distinct router reactions, not the number
@@ -45,6 +49,38 @@ class NoMarketDataError(VendorError):
         if detail:
             msg += f": {detail}"
         super().__init__(msg)
+
+
+class SourceWindowUnavailableError(NoMarketDataError):
+    """A vendor is up, but its feed cannot cover the requested window.
+
+    Yahoo's per-ticker news and its Search both return only the ``N`` most
+    recent stories, and the window filter runs on this side. For an analysis
+    date further back than those stories reach the vendor answers and has
+    nothing to return — on 2026-12-13 both feeds reached one to two days
+    back. Nothing is broken and no retry can help, so the router records it
+    as a source limit rather than a core miss: ``run_robust.py`` used to
+    re-run a finished analysis three times over a window the source never
+    had (a Monday-morning run dated Friday, every week).
+
+    Still a :class:`NoMarketDataError`: the vendor chain moves on to the
+    next vendor exactly as for any other no-data answer.
+    """
+
+
+class VendorTransportError(VendorError):
+    """The vendor could not be reached, and the transport retries ran out.
+
+    Not a :class:`NoMarketDataError`: nothing says the symbol has no data —
+    the request never completed. Raised where a vendor retries transport
+    failures itself (Binance's ``binance_http_retries``); before it existed
+    the exhausted call was reported as "no market data for <symbol>", and
+    the router told the analyst the symbol "may be invalid, delisted, not
+    covered" while dropping the actual cause (``Read timed out …``) from the
+    ledger. The router keeps it as the chain's first error: an optional
+    category answers ``DATA_UNAVAILABLE`` with the message, a core one
+    records ``core_error`` and raises it.
+    """
 
 
 class VendorRateLimitError(VendorError):

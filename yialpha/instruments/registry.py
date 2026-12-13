@@ -1,15 +1,20 @@
 """Persistent point-in-time instrument registry (V2.1 record stage).
 
 The registry is the ``instrument_snapshots`` table of the central ledger
-(:mod:`yialpha.ledger.sqlite`, migration v1). Two entry points:
+(:mod:`yialpha.ledger.sqlite`, migration v1). Three entry points:
 
 * :func:`snapshot_instruments` — the WRITE side, called by the exchangeInfo
   warm hook in :mod:`yialpha.dataflows.binance` with the same payload the
-  warm already fetched (zero extra HTTP). Every symbol row becomes one
-  append-only ``INSERT OR IGNORE`` keyed (symbol, snapshot_available_at,
-  classification_source), so re-warming within the same second is a no-op and
-  a later warm adds a NEW row rather than mutating history — classifications
-  survive restarts and remain replayable.
+  warm already fetched (zero extra HTTP). A symbol row is appended with one
+  ``INSERT OR IGNORE`` keyed (symbol, snapshot_available_at,
+  classification_source) — history is never mutated, so classifications
+  survive restarts and remain replayable — unless the row is identical to the
+  symbol's latest stored one (2026-12-13). The older row then answers every
+  later as-of with the same content, so the new row carried no information.
+  Until then every warm appended its whole payload: about 958 rows, 2 MB, per
+  analysis attempt, three quarters of them byte-identical to the row before.
+* :func:`compact_instrument_snapshots` — removes those repeats from a ledger
+  written before that change (dry run by default).
 * :func:`classify_perp` — the READ side, a point-in-time query used by
   :mod:`yialpha.graph.routing`: the latest snapshot for the symbol with
   ``snapshot_available_at <= as_of`` (evidence that existed at or before the
@@ -32,9 +37,10 @@ coerced to UTC seconds-precision ISO. All stored ``snapshot_available_at``
 values come from :func:`yialpha.ledger.sqlite.utc_now_iso` (identical format),
 so a plain lexicographic ``<=`` is chronologically exact.
 
-Fail-soft contract: neither entry point ever raises into a run. Writes catch
-``sqlite3.Error`` (returning 0 persisted); reads treat a missing ledger DB or
-any SQLite error as "no evidence" and return the ``registry_empty`` record.
+Fail-soft contract: no entry point ever raises into a run. Writes catch
+``sqlite3.Error`` (returning 0 persisted); compaction reports ``error`` in its
+result; reads treat a missing ledger DB or any SQLite error as "no evidence"
+and return the ``registry_empty`` record.
 """
 from __future__ import annotations
 
@@ -42,6 +48,8 @@ import json
 import logging
 import sqlite3
 import threading
+from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -80,24 +88,48 @@ def reset_registry_cache_for_test() -> None:
         _MEMO.clear()
 
 
+#: Columns that say what the exchange lists and how this code classifies it.
+#: Two rows of one symbol equal on all of them are the same evidence recorded
+#: twice; the other columns (``snapshot_available_at``, ``created_at``) only
+#: say when. Every column but ``raw_payload`` is derived from ``raw_payload``
+#: by :func:`_row_to_params`, so a change to the classifying code that changes
+#: a derived column makes the next warm write a new row by itself — no version
+#: number in ``classification_source`` is needed for that.
+_CONTENT_COLUMNS = (
+    "classification_source", "instrument_class", "unsupported_reason",
+    "underlying_type", "underlying_symbol", "quote_asset", "margin_asset",
+    "onboard_date", "status", "session_calendar", "tick_size", "step_size",
+    "min_qty", "min_notional", "leverage_bracket_version",
+    "classification_confidence", "raw_payload",
+)
+_CONTENT_SQL = ", ".join(_CONTENT_COLUMNS)
+
+#: The symbol's newest row, by the same ordering the read side uses.
+_LATEST_CONTENT_SQL = (
+    f"SELECT {_CONTENT_SQL} FROM instrument_snapshots WHERE symbol = ? "
+    "ORDER BY snapshot_available_at DESC, classification_source ASC LIMIT 1"
+)
+
 # ---------------------------------------------------------------------------
-# Write side — append-only snapshots from an exchangeInfo payload.
+# Write side — snapshots from an exchangeInfo payload, appended on change.
 # ---------------------------------------------------------------------------
 
 
 def snapshot_instruments(rows: list[dict[str, Any]], available_at: str) -> int:
     """Persist one exchangeInfo payload into the instrument registry.
 
-    One ``INSERT OR IGNORE`` per symbol row (same-second re-warms dedupe on
-    the table's primary key) inside a single ledger transaction, so a crash
-    never strands half a snapshot. Rows without a usable ``symbol`` string
-    are skipped. Fail-soft: a ``sqlite3.Error`` is logged and swallowed — the
+    One ``INSERT OR IGNORE`` per CHANGED symbol row inside a single ledger
+    transaction, so a crash never strands half of a snapshot. A row is written
+    unless it equals the symbol's latest stored row on every content column
+    (see the module docstring); rows without a usable ``symbol`` string are
+    skipped. Fail-soft: a ``sqlite3.Error`` is logged and swallowed — the
     warm that called this must never fail because the registry did.
 
     Returns the count of NEW rows persisted.
     """
     created_at = utc_now_iso()
     persisted = 0
+    unchanged = 0
     try:
         with ledger_transaction() as cur:
             for row in rows:
@@ -105,6 +137,14 @@ def snapshot_instruments(rows: list[dict[str, Any]], available_at: str) -> int:
                     continue
                 symbol = row.get("symbol")
                 if not isinstance(symbol, str) or not symbol.strip():
+                    continue
+                params = _row_to_params(row, available_at, created_at)
+                # The tuple is (symbol, available_at, *content columns,
+                # created_at) — the content is its middle, in _CONTENT_COLUMNS
+                # order.
+                latest = cur.execute(_LATEST_CONTENT_SQL, (params[0],)).fetchone()
+                if latest is not None and _same_content(tuple(latest), params[2:-1]):
+                    unchanged += 1
                     continue
                 cur.execute(
                     "INSERT OR IGNORE INTO instrument_snapshots ("
@@ -115,7 +155,7 @@ def snapshot_instruments(rows: list[dict[str, Any]], available_at: str) -> int:
                     "step_size, min_qty, min_notional, leverage_bracket_version, "
                     "classification_confidence, raw_payload, created_at"
                     ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    _row_to_params(row, available_at, created_at),
+                    params,
                 )
                 persisted += max(cur.rowcount, 0)
     except sqlite3.Error as exc:
@@ -123,7 +163,27 @@ def snapshot_instruments(rows: list[dict[str, Any]], available_at: str) -> int:
             "instrument registry snapshot failed (nothing persisted): %s", exc
         )
         return 0
+    if unchanged:
+        logger.debug(
+            "instrument registry: %d new row(s); %d unchanged symbol(s) not "
+            "written again",
+            persisted, unchanged,
+        )
     return persisted
+
+
+def _same_content(left: Sequence[Any], right: Sequence[Any]) -> bool:
+    """Column-wise equality with SQL ``IS`` semantics: NULL equals NULL."""
+    return all(
+        (old is None and new is None)
+        or (old is not None and new is not None and old == new)
+        for old, new in zip(left, right, strict=True)
+    )
+
+
+def _content_of(row: sqlite3.Row) -> tuple[Any, ...]:
+    """The content columns of a stored row, in :data:`_CONTENT_COLUMNS` order."""
+    return tuple(row[name] for name in _CONTENT_COLUMNS)
 
 
 def _row_to_params(row: dict[str, Any], available_at: str, created_at: str) -> tuple[Any, ...]:
@@ -392,6 +452,95 @@ def _max_available_at(candidates: list[str]) -> str | None:
     except sqlite3.Error:
         return None
     return latest
+
+
+def compact_instrument_snapshots(*, apply: bool = False) -> dict[str, Any]:
+    """Remove snapshot rows that repeat the row before them (dry run by default).
+
+    Ledgers written before 2026-12-13 hold one row per symbol per warm, so
+    three rows in four repeat the row before them. A row equal to its
+    predecessor — same symbol, every content column, later
+    ``snapshot_available_at`` — answers nothing the predecessor does not
+    answer with the same content, so deleting it changes no point-in-time
+    answer's content. The one visible change: the ``snapshot_available_at``
+    of an answer whose newest row was a repeat becomes the earlier time at
+    which that content was first seen.
+
+    Returns a report: ``rows`` (total), ``redundant`` (how many repeat their
+    predecessor), ``bytes`` (ledger size before), ``deleted`` and ``applied``
+    (both 0 / False unless applied), plus ``bytes_after`` with
+    ``apply=True``. Without ``apply`` the ledger is only ever opened
+    read-only. The caller owns any backup. Fail-soft: a ``sqlite3.Error`` is
+    logged and the report carries ``error``. A ledger that does not exist yet
+    reports zeros.
+    """
+    report: dict[str, Any] = {
+        "applied": False, "rows": 0, "redundant": 0, "deleted": 0, "bytes": 0,
+    }
+    if not ledger_exists():
+        return report
+    try:
+        conn = get_connection(readonly=True)
+        report["rows"] = int(
+            conn.execute("SELECT COUNT(*) FROM instrument_snapshots").fetchone()[0]
+        )
+        redundant: list[tuple[str, str, str]] = []
+        previous: sqlite3.Row | None = None
+        for row in conn.execute(
+            "SELECT symbol, snapshot_available_at, classification_source, "
+            f"{_CONTENT_SQL} FROM instrument_snapshots "
+            "ORDER BY symbol, snapshot_available_at, classification_source"
+        ):
+            if (
+                previous is not None
+                and previous["symbol"] == row["symbol"]
+                and _same_content(_content_of(previous), _content_of(row))
+            ):
+                redundant.append(
+                    (row["symbol"], row["snapshot_available_at"], row["classification_source"])
+                )
+            else:
+                previous = row
+        report["redundant"] = len(redundant)
+        report["bytes"] = _ledger_bytes(conn)
+        if not apply or not redundant:
+            return report
+        deleted = 0
+        conn = get_connection()  # the first write-side open
+        with ledger_transaction(conn=conn) as cur:
+            for key in redundant:
+                cur.execute(
+                    "DELETE FROM instrument_snapshots WHERE symbol = ? "
+                    "AND snapshot_available_at = ? AND classification_source = ?",
+                    key,
+                )
+                deleted += max(cur.rowcount, 0)
+        report.update(applied=True, deleted=deleted)
+        # Deleted rows free pages inside the file; only a checkpoint plus a
+        # VACUUM (which cannot run inside a transaction) hands them back to
+        # the disk. VACUUM rebuilds the database inside the write-ahead log,
+        # so the main file only shrinks when that log is checkpointed back
+        # into it — hence the second checkpoint. While another process holds
+        # the database they fail softly and the pages are reused later.
+        with suppress(sqlite3.Error):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with suppress(sqlite3.Error):
+            conn.execute("VACUUM")
+        with suppress(sqlite3.Error):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        report["bytes_after"] = _ledger_bytes(conn)
+        return report
+    except sqlite3.Error as exc:
+        logger.warning("instrument registry compaction failed: %s", exc)
+        report["error"] = str(exc)
+        return report
+
+
+def _ledger_bytes(conn: sqlite3.Connection) -> int:
+    """Size of the ledger's main database file in bytes."""
+    page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return int(page_count) * int(page_size)
 
 
 def registry_available_at_values(symbol: str) -> list[str]:

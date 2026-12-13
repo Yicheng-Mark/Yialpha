@@ -199,6 +199,51 @@ def test_http_get_error_body_sets_vendor_code(monkeypatch):
 
 
 @pytest.mark.unit
+def test_http_get_error_status_with_a_json_body_sets_vendor_code(monkeypatch):
+    """The shape production answers for a tokenized-stock perp (seen live on
+    2026-12-13): HTTP 400, served as text/plain, body
+    {"code":-4104,"msg":"Invalid contract type."}. The code used to be attached
+    only to an in-200 body, so this reached the wrappers as a bare HTTP error."""
+    monkeypatch.setattr(
+        bn, "_do_request",
+        lambda *_a, **_k: _FakeResponse(400, '{"code":-4104,"msg":"Invalid contract type."}'),
+    )
+    with pytest.raises(NoMarketDataError) as ei:
+        bn._http_get("/futures/data/basis", {"pair": "NVDAUSDT"}, "NVDAUSDT", "NVDAUSDT")
+    assert ei.value.vendor_code == -4104
+    assert str(ei.value).startswith(
+        "No market data for 'NVDAUSDT': Binance HTTP 400: "
+    )
+
+
+@pytest.mark.unit
+def test_http_get_error_status_without_a_json_body_has_no_vendor_code(monkeypatch):
+    monkeypatch.setattr(
+        bn, "_do_request", lambda *_a, **_k: _FakeResponse(502, "<html>bad gateway</html>"),
+    )
+    with pytest.raises(NoMarketDataError) as ei:
+        bn._http_get("/fapi/v1/klines", {"symbol": "BTCUSDT"}, "BTCUSDT", "BTCUSDT")
+    assert ei.value.vendor_code is None
+
+
+@pytest.mark.unit
+def test_basis_on_a_tokenized_stock_perp_discloses_the_structural_gap(monkeypatch):
+    """End to end through the real ``_http_get``: the analyst is told the
+    endpoint does not cover the contract, not a cryptic API error."""
+    monkeypatch.setattr(
+        bn, "_do_request",
+        lambda *_a, **_k: _FakeResponse(400, '{"code":-4104,"msg":"Invalid contract type."}'),
+    )
+    with pytest.raises(NoMarketDataError) as ei:
+        bn.get_binance_basis("NVDAUSDT", 3)
+    assert (
+        "no basis data for this symbol (the /futures/data/basis endpoint does not cover it)"
+        in str(ei.value)
+    )
+    assert "-4104" in str(ei.value)
+
+
+@pytest.mark.unit
 def test_basis_api_rejection_discloses_structural_gap(monkeypatch):
     """MUUSDT-style stock perps have NO /futures/data/basis coverage: Binance
     answers with an in-200 error body (observed code -4104). The raised

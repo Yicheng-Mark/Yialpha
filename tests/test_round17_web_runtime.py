@@ -36,19 +36,8 @@ from web.app import app
 # --------------------------------------------------------------------------- #
 
 
-@pytest.fixture
-def logs_root(monkeypatch, tmp_path):
-    """Point the store at an empty per-test logs root (never ~/.yialpha).
-
-    ``REPORTS_ROOT`` is repointed too: the app's lifespan does
-    ``store.REPORTS_ROOT.mkdir(parents=True, exist_ok=True)`` on startup, so a
-    client fixture that only moved ``LOGS_ROOT`` would touch the real
-    ``~/.yialpha/logs/reports`` on every ``TestClient(app)``.
-    """
-    root = tmp_path / "logs"
-    monkeypatch.setattr(store, "LOGS_ROOT", root)
-    monkeypatch.setattr(store, "REPORTS_ROOT", root / "reports")
-    return root
+# ``logs_root`` comes from conftest: the store and the app's /reports mount,
+# pointed at a per-test directory (never ~/.yialpha).
 
 
 @pytest.fixture
@@ -376,10 +365,14 @@ class TestStoreListTickers:
         assert store.list_tickers() == []
 
     def test_r17_store_sorted_case_insensitively_with_latest_date_rating_and_count(self, logs_root):
+        # Written in name order on purpose: round-18 made ``latest_date`` the
+        # run that was WRITTEN last (modification time; ties keep the name
+        # order), so the last write must also be the newest date here. The
+        # rule itself is pinned in tests/test_round18_web.py.
         _write_state_log(logs_root, "ZVZZT", "2026-06-01", decision="**Rating**: Sell")
-        _write_state_log(logs_root, "aapl", "2026-06-03", decision="**Rating**: Buy")
         _write_state_log(logs_root, "aapl", "2026-06-02", decision="**Rating**: Hold")
         _write_state_log(logs_root, "aapl", "2026-06-02_perp", decision="**Rating**: Sell")
+        _write_state_log(logs_root, "aapl", "2026-06-03", decision="**Rating**: Buy")
         _write_state_log(logs_root, "MSFT", "2026-06-05", decision="**Rating**: Buy")
         entries = store.list_tickers()
         assert [e["ticker"] for e in entries] == ["aapl", "MSFT", "ZVZZT"]
@@ -1241,6 +1234,9 @@ def test_r17_app_health_route_serves_the_real_preflight_without_leaking_the_key(
         def history(self, **kwargs):
             return [1.0, 2.0]
 
+        def get_news(self, count=0):
+            return [{"id": "story-1"}]
+
     def create_connection(addr, timeout=None):
         probes.append(addr)
         return types.SimpleNamespace(close=lambda: None)
@@ -1264,13 +1260,20 @@ def test_r17_app_health_route_serves_the_real_preflight_without_leaking_the_key(
         "YIALPHA_LLM_PROVIDER set",
         "proxy 127.0.0.1:1080 reachable",
         "yfinance pulled SPY",
+        "yfinance news for SPY",
         "DeepSeek API reachable",
     }
     for name in ("DEEPSEEK_API_KEY set", "YIALPHA_LLM_PROVIDER set", "proxy 127.0.0.1:1080 reachable"):
         assert by_name[name]["ok"] is True, by_name[name]
     assert by_name["yfinance pulled SPY"]["ok"] is True
+    assert by_name["yfinance news for SPY"] == {
+        "name": "yfinance news for SPY", "ok": True, "hint": "",
+    }
     # Every hint in the body is a static operator hint / status code.
-    assert all(c["hint"] in ("", "HTTP 200", ".env not loaded — start from the project root (dir with .env)", "confirm V2Ray/Xray on that port", ".env missing YIALPHA_LLM_PROVIDER", "proxy / PySocks / Yahoo rate-limit") for c in payload["checks"])
+    assert all(c["hint"] in ("", "HTTP 200", ".env not loaded — start from the project root (dir with .env)", "confirm V2Ray/Xray on that port", ".env missing YIALPHA_LLM_PROVIDER", "proxy / PySocks / Yahoo rate-limit",
+        "a proxy variable is exported as an empty string; .env cannot override it — "
+        "unset it or export a URL",
+    ) for c in payload["checks"])
     assert by_name["DeepSeek API reachable"] == {
         "name": "DeepSeek API reachable", "ok": True, "hint": "HTTP 200",
     }

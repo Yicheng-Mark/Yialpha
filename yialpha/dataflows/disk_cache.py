@@ -177,6 +177,22 @@ def max_stale_days() -> float:
     return n if n >= 0 and math.isfinite(n) else 30.0
 
 
+def _format_age(age_days: float) -> str:
+    """An age in the unit a reader can use.
+
+    Every cache with a minute-scale TTL (news search, the social feeds) used
+    to read "age 0.0 days" for its first 2.4 hours — a 45-minute-old reply
+    served as stale looked brand new (2026-12-13).
+    """
+    if not math.isfinite(age_days):
+        return "unknown age"
+    if age_days < 1 / 24:
+        return f"{age_days * 1_440:.1f} minutes"
+    if age_days < 1:
+        return f"{age_days * 24:.1f} hours"
+    return f"{age_days:.1f} days"
+
+
 def _age_seconds(mtime: float) -> float:
     """Age of a cache file in seconds, clamped at zero.
 
@@ -282,8 +298,8 @@ def cached_or_fetch(
                     return None
                 raise
             logger.warning(
-                "%s: fetch failed; serving STALE cache for %s (age %.1f days)",
-                vendor, validated, age,
+                "%s: fetch failed; serving STALE cache for %s (age %s)",
+                vendor, validated, _format_age(age),
             )
             # The serve "succeeds", so the router would never see the failure
             # — record it as data-quality evidence instead so the run's
@@ -291,7 +307,7 @@ def cached_or_fetch(
             quality.record_sentinel(
                 f"{vendor}/{filename}",
                 quality.KIND_STALE_CACHE,
-                f"served stale cache (age {age:.1f} days) after fetch failure",
+                f"served stale cache (age {_format_age(age)}) after fetch failure",
             )
             return stale
         if fail_open:

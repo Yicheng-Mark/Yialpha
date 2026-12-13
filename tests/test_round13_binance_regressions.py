@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -31,6 +32,7 @@ import pytest
 import yialpha.dataflows.binance as bn
 import yialpha.dataflows.perp_bundle as pb
 from yialpha.dataflows import coingecko_vendor as cg, defillama_vendor as dl
+from yialpha.dataflows.config import get_config
 
 # --------------------------------------------------------------------------- #
 # D1 [P3] — adlQuantile zero-match must degrade, never render data[0]
@@ -207,7 +209,19 @@ def test_warm_equity_perp_bases_reader_not_blocked_by_fetch(monkeypatch):
             return second
 
         monkeypatch.setattr(bn, "_http_get", slow_http)
-        warmer = threading.Thread(target=bn.warm_equity_perp_bases)
+        seen: dict[str, object] = {}
+
+        def warm_on_worker() -> frozenset[str]:
+            seen["registry_flag"] = get_config().get("instrument_registry")
+            return bn.warm_equity_perp_bases()
+
+        # copy_context(): a bare Thread starts with an EMPTY ContextVar context,
+        # so inside the worker get_config() returned DEFAULT_CONFIG — registry
+        # flag on, default ledger path — and the warm appended this test's fake
+        # TSLAUSDT row to the developer's real ledger on every full run (536
+        # rows by 2026-11-29). The worker must see the test's config, the same
+        # contract as dataflows.config.submit_with_context.
+        warmer = threading.Thread(target=copy_context().run, args=(warm_on_worker,))
         warmer.start()
         assert started.wait(timeout=5.0)
 
@@ -226,6 +240,9 @@ def test_warm_equity_perp_bases_reader_not_blocked_by_fetch(monkeypatch):
         # The swap landed once the fetch completed — all-new, all at once.
         assert bn.equity_perp_bases() == frozenset({"TSLA"})
         assert bn.equity_perp_listing_info().keys() == {"TSLA"}
+        # Leak pin: the worker ran under the TEST's config (conftest holds the
+        # registry flag off), never under DEFAULT_CONFIG (flag on).
+        assert seen["registry_flag"] is False
     finally:
         bn.refresh_equity_perp_bases()  # back to seed for later tests
 
@@ -276,13 +293,19 @@ def test_warm_equity_perp_bases_single_flight_double_check(monkeypatch):
         monkeypatch.setattr(bn, "_EQUITY_PERP_WARM_GATE", _GateCountingWarmers())
         barrier = threading.Barrier(2)
         results: dict[str, frozenset] = {}
+        registry_flags: dict[str, object] = {}
 
         def worker(name):
             barrier.wait()  # maximize the simultaneous-miss window
+            registry_flags[name] = get_config().get("instrument_registry")
             results[name] = bn.warm_equity_perp_bases()
 
+        # One context copy per thread (a Context cannot be entered by two
+        # threads at once) so both warmers see the TEST's config — see the
+        # reader test above for the leak a bare thread caused.
         threads = [
-            threading.Thread(target=worker, args=(n,)) for n in ("a", "b")
+            threading.Thread(target=copy_context().run, args=(worker, n))
+            for n in ("a", "b")
         ]
         for t in threads:
             t.start()
@@ -292,5 +315,8 @@ def test_warm_equity_perp_bases_single_flight_double_check(monkeypatch):
         assert sorted(results) == ["a", "b"]  # both warmers returned
         assert len(fetches) == 1  # one request per stale window, not two
         assert results["a"] == results["b"] == frozenset({"TSLA"})
+        # Leak pin: both warmers ran under the TEST's config (registry flag
+        # off), never under DEFAULT_CONFIG (flag on).
+        assert registry_flags == {"a": False, "b": False}
     finally:
         bn.refresh_equity_perp_bases()

@@ -33,6 +33,12 @@ KIND_NO_DATA = "no_data"                    # core category: NO_DATA_AVAILABLE
 KIND_OPTIONAL_UNAVAILABLE = "optional_unavailable"  # optional: DATA_UNAVAILABLE
 KIND_STALE_CACHE = "stale_cache"            # vendor failed; stale disk cache served
 KIND_CORE_ERROR = "core_error"              # core category: every vendor errored
+# The vendor answered, but its feed cannot reach the requested window (a
+# latest-N news feed asked for a past date — errors.SourceWindowUnavailableError).
+# Nothing is broken and no retry can help, so it is not a core miss: it never
+# counts toward core_sentinel_count or the vacuum verdict. It is still listed,
+# counted on its own (source_limit_count) and disclosed in the report.
+KIND_SOURCE_LIMIT = "source_limit"
 
 #: Counted into ``core_sentinel_count`` alongside :data:`KIND_NO_DATA` — both
 #: mean "the analysis decided without this core category's data".
@@ -57,11 +63,12 @@ _events_var: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "yialpha_data_quality_events", default=None
 )
 
-# Distinct CORE-category methods that returned data this run. Set in the
-# submitting context (same contract as _events_var) so node contexts mutate the
-# shared object the parent reads back. Only the router records successes —
-# direct-connect tools do not participate in the vacuum verdict.
-_success_var: ContextVar[set[str] | None] = ContextVar(
+# The CORE-category bases that returned data this run (see _CoreSuccesses for
+# what the values are). Set in the submitting context (same contract as
+# _events_var) so node contexts mutate the shared object the parent reads
+# back. Only the router records successes — direct-connect tools do not
+# participate in the vacuum verdict.
+_success_var: ContextVar[_CoreSuccesses | None] = ContextVar(
     "yialpha_data_quality_core_successes", default=None
 )
 
@@ -79,11 +86,11 @@ def ensure_run_context() -> None:
     the parent reads back. Appends are GIL-atomic and recording stays
     append-only, so concurrent node contexts are safe.
 
-    Always installs a fresh list (and a fresh core-success set): a crashed
+    Always installs a fresh list (and a fresh core-success map): a crashed
     prior run in the same worker context cannot leak its events into this one.
     """
     _events_var.set([])
-    _success_var.set(set())
+    _success_var.set(_CoreSuccesses())
 
 
 def record_sentinel(
@@ -127,19 +134,76 @@ def _success_key(method: str, qualifier: str = "") -> str:
     return f"{m}[{q}]" if q else m
 
 
-def _is_recovered(event: dict[str, Any], core_successes: set[str]) -> bool:
-    """True when the SAME method AND qualifier served data this run.
+class _CoreSuccesses(dict):
+    """Which core bases served data this run, and from which point of the
+    event list on.
+
+    Maps each success key (``method``, or ``method[qualifier]``) to the number
+    of sentinel events that had been recorded when its LATEST success was. A
+    sentinel is recovered only by a success recorded AFTER it — its position
+    in the list is below that number (see :func:`_is_recovered`).
+
+    Compares equal to a plain set of the same keys, so a caller that only asks
+    *which* bases served keeps working. A plain ``set`` handed to
+    :func:`summarize_quality` / :func:`classify_quality` (hand-built evidence,
+    older callers) says which bases served but not when, and keeps the old
+    membership rule.
+    """
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:  # type: ignore[override]
+        if isinstance(other, (set, frozenset)):
+            return set(self) == other
+        return dict.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:  # type: ignore[override]
+        equal = self.__eq__(other)
+        return NotImplemented if equal is NotImplemented else not equal
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+#: What the summarisers accept for "which core bases served": the ordered
+#: map the recorder keeps, or a plain set (the membership rule).
+CoreSuccessesLike = _CoreSuccesses | set[str] | frozenset[str]
+
+
+def _is_recovered(
+    event: dict[str, Any], core_successes, position: int | None = None
+) -> bool:
+    """True when the SAME method AND qualifier served data AFTER this event.
 
     An event with a qualifier matches only a qualified success of that exact
     basis; an unqualified event matches a bare-method success. This is what
     keeps the overlay's decision-time sentinels (unqualified, never retried)
     critical even while the analysts' qualified router calls succeeded.
+
+    Order matters for a hard error (2026-12-13). The rule used to be set
+    membership: ONE success of a method un-counted every sentinel of that
+    method in the run, before or after it, for any ticker, window or query. A
+    vendor that started failing mid-run — a rate limit that began after the
+    first call — raised, was recorded ``core_error``, and left no count and
+    no banner. A success recorded before a ``core_error`` no longer recovers
+    it.
+
+    An empty-window miss (``no_data``) keeps the membership rule. The vendor
+    answered and had nothing for that window; analysts ask the same tool for
+    several windows, and a second, narrower window that comes back empty
+    after a first one that had data is an ordinary answer. Counting it made
+    every such run DEGRADED (found in review the same day).
     """
     method = str(event.get("method", ""))
     qualifier = str(event.get("qualifier", "") or "")
-    if qualifier:
-        return _success_key(method, qualifier) in core_successes
-    return method in core_successes
+    key = _success_key(method, qualifier) if qualifier else method
+    if not isinstance(core_successes, dict):
+        return key in core_successes  # a plain set carries no order
+    latest = core_successes.get(key)
+    if latest is None:
+        return False
+    if event.get("kind") != KIND_CORE_ERROR:
+        return True
+    return position is None or latest > position
 
 
 def record_success(method: str, qualifier: str = "") -> None:
@@ -154,11 +218,17 @@ def record_success(method: str, qualifier: str = "") -> None:
     :func:`record_sentinel`.
     """
     try:
-        methods = _success_var.get()
-        if methods is None:
-            methods = set()
-            _success_var.set(methods)
-        methods.add(_success_key(method, qualifier))
+        successes = _success_var.get()
+        if successes is None:
+            successes = _CoreSuccesses()
+            _success_var.set(successes)
+        # Anything else that is not a mapping raises below and is left
+        # in place (the caller's object, never ours to replace).
+        events = _events_var.get()
+        position = len(events) if events else 0
+        key = _success_key(method, qualifier)
+        if successes.get(key, -1) < position:
+            successes[key] = position
     except Exception:  # noqa: BLE001 -- evidence must never break the run
         pass
 
@@ -169,10 +239,13 @@ def snapshot_quality() -> list[dict[str, Any]]:
     return [dict(e) for e in events] if events else []
 
 
-def snapshot_core_successes() -> set[str]:
-    """Copy the core-category methods that returned data this run."""
-    methods = _success_var.get()
-    return set(methods) if methods else set()
+def snapshot_core_successes() -> _CoreSuccesses | set[str]:
+    """Copy the core-category bases that returned data this run (with their
+    positions — see :class:`_CoreSuccesses`)."""
+    successes = _success_var.get()
+    if not isinstance(successes, _CoreSuccesses):
+        return set(successes) if successes else set()
+    return _CoreSuccesses(successes)
 
 
 def reset_quality() -> None:
@@ -183,7 +256,7 @@ def reset_quality() -> None:
 
 def is_data_vacuum(
     events: list[dict[str, Any]] | None,
-    core_successes: set[str] | None = None,
+    core_successes: CoreSuccessesLike | None = None,
 ) -> bool:
     """True when core calls were attempted but none returned data.
 
@@ -200,7 +273,7 @@ def is_data_vacuum(
 
 def summarize_quality(
     events: list[dict[str, Any]] | None,
-    core_successes: set[str] | None = None,
+    core_successes: CoreSuccessesLike | None = None,
 ) -> dict[str, Any]:
     """Build the ``data_quality`` block written into full_states_log.
 
@@ -214,29 +287,29 @@ def summarize_quality(
     events = events or []
     core_successes = core_successes or set()
     # Recovery-aware: a core-kind sentinel whose own (method, qualifier)
-    # later served data is "(recovered)" in classify_quality — the run's
-    # FINAL data state has that basis, so run_robust's DEGRADED verdict
-    # must not re-run a completed run over it either (the two consumers of
-    # the same evidence cannot disagree about the same event).
-    core_sentinel_count = sum(
-        1 for e in events
+    # served data LATER in the run is "(recovered)" in classify_quality —
+    # the run's FINAL data state has that basis, so run_robust's DEGRADED
+    # verdict must not re-run a completed run over it either (the two
+    # consumers of the same evidence cannot disagree about the same event).
+    unrecovered_core = [
+        e.get("kind")
+        for position, e in enumerate(events)
         if e.get("kind") in _CORE_SENTINEL_KINDS
-        and not _is_recovered(e, core_successes)
-    )
+        and not _is_recovered(e, core_successes, position)
+    ]
+    core_sentinel_count = len(unrecovered_core)
     stale_cache_count = sum(1 for e in events if e.get("kind") == KIND_STALE_CACHE)
+    source_limit_count = sum(1 for e in events if e.get("kind") == KIND_SOURCE_LIMIT)
     return {
         "sentinels": events,
         "core_sentinel_count": core_sentinel_count,
-        "core_error_count": sum(
-            1 for e in events
-            if e.get("kind") == KIND_CORE_ERROR
-            and not _is_recovered(e, core_successes)
-        ),
+        "core_error_count": unrecovered_core.count(KIND_CORE_ERROR),
         "core_ok_count": len(core_successes),
         "optional_sentinel_count": sum(
             1 for e in events if e.get("kind") == KIND_OPTIONAL_UNAVAILABLE
         ),
         "stale_cache_count": stale_cache_count,
+        "source_limit_count": source_limit_count,
         "degraded_count": core_sentinel_count + stale_cache_count,
         # The vacuum verdict itself stays on raw evidence: "attempted and
         # zero successes" (any recorded success un-vacuums).
@@ -408,7 +481,7 @@ def is_perp_core_method(method: str) -> bool:
 
 def classify_quality(
     events: list[dict[str, Any]] | None,
-    core_successes: set[str] | None = None,
+    core_successes: CoreSuccessesLike | None = None,
 ) -> dict[str, Any]:
     """Classify a run's sentinel evidence into the four-tier scale.
 
@@ -452,7 +525,7 @@ def classify_quality(
 
     critical_missing: list[str] = []
     auxiliary: list[str] = []
-    for e in events:
+    for position, e in enumerate(events):
         method = str(e.get("method", ""))
         kind = str(e.get("kind", ""))
         qualifier = str(e.get("qualifier", "") or "")
@@ -466,8 +539,8 @@ def classify_quality(
             label = f"{method}[{qualifier}]({kind})" if qualifier else (
                 f"{method}({kind})" if kind else method
             )
-            if _is_recovered(e, core_successes):
-                # Same method AND qualifier served data later in the run —
+            if _is_recovered(e, core_successes, position):
+                # Same method AND qualifier served data LATER in the run —
                 # disclosed as auxiliary, never a veto.
                 auxiliary.append(f"{label} (recovered)")
             elif _is_critical_failure(method, category, qualifier):
@@ -476,6 +549,11 @@ def classify_quality(
                 auxiliary.append(label)
         elif kind == KIND_STALE_CACHE:
             auxiliary.append(f"{method}(stale_cache)")
+        elif kind == KIND_SOURCE_LIMIT:
+            # The source cannot look back that far: disclosed like the other
+            # auxiliary degradations (the analysis had less to work with),
+            # never a veto.
+            auxiliary.append(f"{method}(source_limit)")
 
     if critical_missing:
         tier = TIER_DEGRADED_CRITICAL

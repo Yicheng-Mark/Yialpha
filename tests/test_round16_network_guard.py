@@ -14,6 +14,7 @@ different ``NetworkAccessError``.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import socket
 import sys
@@ -283,3 +284,170 @@ class TestGuardTeardown:
 
     def test_r16_clean_guard_passes(self, _hermetic_no_network):
         type(_hermetic_no_network)().assert_offline()
+
+
+def _conftest_of(guard):
+    """The conftest module ``guard``'s class was defined in (see the docstring
+    on why it is looked up rather than imported)."""
+    return sys.modules[type(guard).__module__]
+
+
+def _flip_first_letter(path):
+    """The same directory under the other spelling of its drive letter
+    (``C:\\…`` vs ``c:\\…``). On a POSIX path the first letter is ``/``, so
+    this returns ``path`` unchanged."""
+    return path[0].swapcase() + path[1:]
+
+
+@pytest.mark.unit
+class TestProjectFrameSpelling:
+    """A project frame is recognised by WHERE its file is, not by how the path
+    that reached it was spelled.
+
+    ``_PROJECT_ROOT`` is the resolved spelling. The package under test is
+    imported through the entry ``python -m`` / pytest put first on
+    ``sys.path`` — the working directory as the shell spells it, which can be
+    ``c:\\…`` where ``resolve()`` says ``C:\\…`` — so its frames carried a
+    spelling the prefix test did not recognise. The guards still refused, but
+    their record named the test (or nothing) instead of the product call that
+    made the touch, which is the one line the record exists to give.
+    """
+
+    def test_project_frame_follows_the_platforms_own_path_rules(
+        self, _hermetic_no_network
+    ):
+        is_project_frame = _conftest_of(_hermetic_no_network)._is_project_frame
+        root = _conftest_of(_hermetic_no_network)._PROJECT_ROOT
+        inside = root + os.path.join("yialpha", "_spelling_probe_.py")
+        in_venv = root + os.path.join(".venv", "site-packages", "pkg", "mod.py")
+        assert is_project_frame(inside) is True
+        assert is_project_frame(in_venv) is False
+        # Code objects without a file are never project frames.
+        assert is_project_frame("<frozen runpy>") is False
+        assert is_project_frame("") is False
+        assert is_project_frame(None) is False  # type: ignore[arg-type]
+
+        for respelled in (_flip_first_letter, lambda p: p.replace(os.sep, "/")):
+            spelled = respelled(inside)
+            # What counts as "the same path" is the platform's rule, read off
+            # ``os.path.normcase`` — folding on Windows, exact on POSIX — so a
+            # fix that folded on every platform would be caught here too.
+            same_file = os.path.normcase(spelled) == os.path.normcase(inside)
+            assert is_project_frame(spelled) is same_file, spelled
+            if same_file:
+                # The exclusion holds under the other spelling as well.
+                assert is_project_frame(respelled(in_venv)) is False, spelled
+
+    def test_conftest_frames_are_skipped_by_identity_not_by_path(
+        self, _hermetic_no_network
+    ):
+        # 2026-12-13: the conftest's own frames used to be excluded by comparing
+        # their file name with __file__. A frame carries the spelling of the
+        # FIRST compile of conftest in this checkout, so a checkout entered
+        # later by another spelling (8.3 short name, junction) named the
+        # conftest's own frames as the product call. The file itself IS a
+        # project file; what is skipped is the namespace.
+        conftest = _conftest_of(_hermetic_no_network)
+        own_file = os.path.abspath(conftest.__file__)
+        assert conftest._is_project_frame(own_file) is True
+        frames = conftest._project_frames()
+        # Called from this test: the innermost project frame is the test, and
+        # nothing from conftest.py is listed.
+        assert frames[0].endswith("test_conftest_frames_are_skipped_by_identity_not_by_path"), frames
+        assert not any(frame.startswith(os.path.join("tests", "conftest.py")) for frame in frames), frames
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="only Windows keeps a path's spelling; elsewhere the respelled "
+               "path is another file",
+    )
+    def test_record_names_the_call_under_the_other_spelling(
+        self, _hermetic_no_network
+    ):
+        mod = _conftest_of(_hermetic_no_network)
+        plain = mod._PROJECT_ROOT + os.path.join("yialpha", "_spelling_probe_.py")
+        spelled = _flip_first_letter(plain)
+        assert spelled != plain
+        assert os.path.normcase(spelled) == os.path.normcase(plain)
+        source = (
+            "import socket\n"
+            "def touch():\n"
+            "    socket.create_connection(('127.0.0.1', 9), timeout=1)\n"
+        )
+        namespace = {}
+        exec(compile(source, spelled, "exec"), namespace)
+
+        guard = type(_hermetic_no_network)()
+        patcher = pytest.MonkeyPatch()
+        guard.install(patcher)
+        try:
+            _swallow(namespace["touch"])
+        finally:
+            patcher.undo()
+        [attempt] = guard.attempts
+        frames = attempt.split(" via ", 1)[1].split(" <- ")
+        # Innermost project frame first, under the project-root-relative name
+        # whatever case the drive letter came in.
+        assert re.fullmatch(r"yialpha[\\/]_spelling_probe_\.py:3 touch", frames[0]), frames[0]
+
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="directory junctions exist only on Windows",
+    )
+    def test_project_frame_follows_a_junction(self, _hermetic_no_network, tmp_path):
+        # 2026-12-13: the normcase fix folded case and slashes, nothing else. A
+        # checkout entered through a junction was not recognised as project
+        # code, so a guard's record named the conftest's own frames — or
+        # nothing at all.
+        import _winapi
+
+        conftest = _conftest_of(_hermetic_no_network)
+        root = conftest._PROJECT_ROOT
+        junction = tmp_path / "linked_root"
+        _winapi.CreateJunction(root, str(junction))
+        try:
+            via_junction = os.path.join(str(junction), "yialpha", "__init__.py")
+            assert os.path.normcase(via_junction).startswith(
+                os.path.normcase(str(tmp_path))
+            )
+            assert conftest._is_project_frame(via_junction) is True
+            # The virtualenv exclusion holds through the junction as well.
+            in_venv = os.path.join(str(junction), ".venv", "site-packages", "pkg", "mod.py")
+            assert conftest._is_project_frame(in_venv) is False
+            # A junction to somewhere ELSE is not project code.
+            elsewhere = tmp_path / "elsewhere"
+            elsewhere.mkdir()
+            other_link = tmp_path / "linked_elsewhere"
+            _winapi.CreateJunction(str(elsewhere), str(other_link))
+            try:
+                assert conftest._is_project_frame(
+                    os.path.join(str(other_link), "yialpha", "__init__.py")
+                ) is False
+            finally:
+                os.rmdir(other_link)
+        finally:
+            os.rmdir(junction)  # removes the link, never what it points to
+        assert os.path.isfile(os.path.join(root, "yialpha", "__init__.py"))
+        assert not junction.exists()
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="8.3 short names exist only on Windows",
+    )
+    def test_project_frame_follows_8_3_short_names(self, _hermetic_no_network):
+        # The other spelling normcase cannot fold. Whether one exists is a
+        # per-directory property of the volume, so the test skips where the
+        # checkout has none (seen on the same machine: Temp has them, the
+        # project directory does not).
+        import ctypes
+
+        conftest = _conftest_of(_hermetic_no_network)
+        existing = os.path.join(conftest._PROJECT_ROOT, "yialpha", "__init__.py")
+        buffer = ctypes.create_unicode_buffer(1024)
+        got = ctypes.windll.kernel32.GetShortPathNameW(existing, buffer, len(buffer))
+        assert got, ctypes.GetLastError()
+        short = buffer.value
+        if os.path.normcase(short) == os.path.normcase(existing):
+            pytest.skip(reason="this directory has no 8.3 short name")
+        assert conftest._is_project_frame(short) is True, short

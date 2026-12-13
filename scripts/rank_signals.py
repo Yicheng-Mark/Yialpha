@@ -47,6 +47,7 @@ from trade_ticket import (  # noqa: E402
     parse_market,
     parse_pm_decision,
     parse_trader,
+    read_run_quality,
     resolve_levels,
 )
 
@@ -213,6 +214,7 @@ def analyze_ticker(ticker: str) -> dict | None:
                     if direction in ("long", "short") else (None, {}))
 
     regime = parsed_pm.get("ovl_drawdown_regime")
+    quality = read_run_quality(rd)
     return {
         "ticker": ticker,
         "status": "ok",
@@ -238,6 +240,12 @@ def analyze_ticker(ticker: str) -> dict | None:
             regime in BLOCKED_REGIMES
             or parsed_pm.get("ovl_action") == "blocked"
         ),
+        # 同一级的另外两个「框架拒绝」（与 trade_ticket.build_ticket 同口径）：
+        # 框架判定 NO_TRADE；报告是降级运行（核心数据类目没拿到数据）。
+        "tradeability": parsed_pm.get("ovl_tradeability"),
+        "untradeable": parsed_pm.get("ovl_tradeability") == "NO_TRADE",
+        "degraded": quality["degraded"],
+        "core_sentinel_count": quality["core_sentinel_count"],
     }
 
 
@@ -267,7 +275,8 @@ def _asset_cn(t):
 DIR_BADGE = {"long": "🟢 做多", "short": "🔴 做空", "hold": "⚪ 观望"}
 
 
-def render_rank(rows: list[dict], tickers: list[str], top: int, capital=None) -> str:
+def render_rank(rows: list[dict], tickers: list[str], top: int, capital=None,
+                allow_degraded: bool = False) -> str:
     ok = [r for r in rows if r.get("status") == "ok"]
     missing = [r for r in rows if r.get("status") != "ok"]
 
@@ -285,13 +294,20 @@ def render_rank(rows: list[dict], tickers: list[str], top: int, capital=None) ->
                  + (f"（展示每类前 {top}）" if top else ""))
     lines.append("> 综合信心分 = 评级 55% + 情绪 25% + 盈亏比 20%（缺失分量重归一化）。"
                  "信心分是**代理分，非校准概率**。评级中/英文均识别。"
-                 "⚠️ = 回撤熔断（框架已拒部署，不进 #1 推荐）。")
+                 "⚠️熔断 / ⛔NO_TRADE / ⚠️降级 = 框架已拒绝、或报告缺核心数据"
+                 "（降级可用 --allow-degraded 放行），都不进 #1 推荐。")
     lines.append("")
+
+    def refused(r):
+        """#1 候选跳过的三类：熔断、框架判 NO_TRADE、降级运行（未放行）。"""
+        if r.get("blocked") or r.get("untradeable"):
+            return True
+        return bool(r.get("degraded")) and not allow_degraded
 
     def pick_top(group):
         """#1 候选：跳过被熔断的。"""
         for r in group:
-            if not r.get("blocked"):
+            if not refused(r):
                 return r
         return None
 
@@ -307,7 +323,13 @@ def render_rank(rows: list[dict], tickers: list[str], top: int, capital=None) ->
         lines.append("| # | Ticker | 评级 | 信心分 | 情绪/10 | 盈亏比 | 入场 | 止损 | 报告日期 | 资产 | |")
         lines.append("|---|---|---|---:|---:|---:|---|---|---|---|---|")
         for i, r in enumerate(group[:top] if top else group, 1):
-            flag = " ⚠️熔断" if r.get("blocked") else ""
+            flag = ""
+            if r.get("blocked"):
+                flag += " ⚠️熔断"
+            if r.get("untradeable"):
+                flag += " ⛔NO_TRADE"
+            if r.get("degraded"):
+                flag += " ⚠️降级"
             star = ""
             if r is top_long:
                 star = " ← **最强多头**"
@@ -369,7 +391,7 @@ def render_rank(rows: list[dict], tickers: list[str], top: int, capital=None) ->
         lines.append(f"- 最强空头 `{top_short['ticker']}` → "
                      f"`python scripts/trade_ticket.py --ticker {top_short['ticker']} --capital <你的资金>`")
     if not top_long and not top_short:
-        lines.append("- 本组无可推荐标的（全为观望 / 熔断 / 无报告）。")
+        lines.append("- 本组无可推荐标的（全为观望 / 熔断 / NO_TRADE / 降级 / 无报告）。")
     lines.append("")
     lines.append("---")
     lines.append("*免责声明：信心分为代理分（评级+情绪+盈亏比加权），基于 LLM 分析结论与历史公式，"
@@ -389,17 +411,17 @@ def render_rank(rows: list[dict], tickers: list[str], top: int, capital=None) ->
             lines.append("")
             lines.append(f"---\n# 附：`{r['ticker']}` 执行单（capital={capital}, moderate 档）")
             try:
-                lines.append(_render_ticket_md(Path(r["report_dir"]), capital))
+                lines.append(_render_ticket_md(Path(r["report_dir"]), capital, allow_degraded))
             except Exception as e:
                 lines.append(f"_(生成执行单失败：{e})_")
 
     return "\n".join(lines)
 
 
-def _render_ticket_md(report_dir: Path, capital: float) -> str:
+def _render_ticket_md(report_dir: Path, capital: float, allow_degraded: bool = False) -> str:
     """调 trade_ticket.build_ticket + render_ticket 出完整执行单 markdown。"""
     from trade_ticket import build_ticket as _bt, render_ticket as _rt
-    return _rt(_bt(report_dir, capital, "moderate"))
+    return _rt(_bt(report_dir, capital, "moderate", allow_degraded=allow_degraded))
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +435,8 @@ def main():
     ap.add_argument("--since", help="只排报告日期 ≥ 此日的（YYYY-MM-DD）")
     ap.add_argument("--capital", type=float, help="给了则对 #1 多头/#1 空头追加完整执行单")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("--allow-degraded", action="store_true",
+                    help="降级运行（有核心数据类目没拿到数据）的报告照常进 #1 推荐；默认不进")
     args = ap.parse_args()
 
     # Round-13 [P3]：负 --top 使 group[:top] 尾切——做多/做空表静默丢掉
@@ -477,7 +501,8 @@ def main():
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
     else:
-        print(render_rank(rows, tickers, args.top, args.capital))
+        print(render_rank(rows, tickers, args.top, args.capital,
+                          allow_degraded=args.allow_degraded))
 
 
 if __name__ == "__main__":

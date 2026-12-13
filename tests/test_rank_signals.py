@@ -74,11 +74,15 @@ def make_report(
     market_price: str | None = None,
     complete: bool = True,
     complete_mtime: float | None = None,
+    decision_extra: str = "",
+    complete_md: str | None = None,
 ) -> Path:
     """Build one fake report dir with exactly the files/fields the script reads.
 
     ``pm_target`` / ``entry`` / ``stop`` / ``ovl_stop`` are RAW strings so a
-    test can feed "$120.00", "100.00" or "1.14e-05" verbatim.
+    test can feed "$120.00", "100.00" or "1.14e-05" verbatim. ``decision_extra``
+    is appended verbatim to decision.md (overlay bullets the builder has no
+    keyword for); ``complete_md`` replaces the default complete_report.md body.
     """
     d = root / f"{ticker}_{stamp}"
     decision = ["# Portfolio Decision"]
@@ -96,6 +100,8 @@ def make_report(
         decision.append(f"- **Drawdown Regime**: {ovl_regime}")
     if ovl_action:
         decision.append(f"- **Action**: {ovl_action}")
+    if decision_extra:
+        decision.append(decision_extra)
     _write(d / "5_portfolio" / "decision.md", "\n".join(decision) + "\n")
 
     trader = []
@@ -119,7 +125,7 @@ def make_report(
     )
     if complete:
         cr = d / "complete_report.md"
-        cr.write_text("done\n", encoding="utf-8")
+        cr.write_text("done\n" if complete_md is None else complete_md, encoding="utf-8")
         if complete_mtime is not None:
             os.utime(cr, (complete_mtime, complete_mtime))
     return d
@@ -358,6 +364,65 @@ def test_blocked_action_with_normal_regime_flags_circuit_breaker(reports_root):
     rendered = rs.render_rank(rows, ["SECTORCAP"], top=10)
     assert "熔断" in rendered
     assert "最强多头" not in rendered
+
+
+_NO_TRADE_BULLET = (
+    "- **Tradeability**: NO_TRADE (critical_data_missing)\n"
+)
+_DEGRADED_COMPLETE = (
+    "# Trading Analysis Report\n\n## Data Quality\n\n"
+    "⚠ **DEGRADED RUN**: 9 core data categories returned no usable data — the "
+    "analysis decided WITHOUT that data. Weigh the conclusions accordingly.\n"
+)
+
+
+@pytest.mark.unit
+def test_no_trade_and_degraded_reports_are_flagged_and_never_the_top_pick(reports_root):
+    # 2026-12-13: only the drawdown breaker kept a report out of the #1 pick.
+    # A report whose overlay says Tradeability NO_TRADE, or that is a DEGRADED
+    # run (core data missing), ranked as 最强多头 and was handed to
+    # trade_ticket. Both are framework refusals of a different kind.
+    make_report(reports_root, "REFUSED", rating="Buy", pm_target="120.00",
+                entry="100.00", stop="92.00", sentiment=9.8,
+                decision_extra=_NO_TRADE_BULLET)
+    make_report(reports_root, "NODATA", rating="Buy", pm_target="120.00",
+                entry="100.00", stop="88.00", sentiment=9.4,
+                complete_md=_DEGRADED_COMPLETE)
+    make_report(reports_root, "CLEAN", rating="Overweight",
+                entry="100.00", stop="90.00", sentiment=9.0)
+
+    rows = {t: rs.analyze_ticker(t) for t in ("REFUSED", "NODATA", "CLEAN")}
+    assert rows["REFUSED"]["untradeable"] is True
+    assert rows["REFUSED"]["tradeability"] == "NO_TRADE"
+    assert rows["REFUSED"]["degraded"] is False
+    assert rows["NODATA"]["degraded"] is True
+    assert rows["NODATA"]["core_sentinel_count"] == 9
+    assert rows["NODATA"]["untradeable"] is False
+    assert rows["CLEAN"]["untradeable"] is False
+    assert rows["CLEAN"]["degraded"] is False
+
+    rendered = rs.render_rank(list(rows.values()), ["REFUSED", "NODATA", "CLEAN"], top=10)
+    # Order is by score: the two refused reports still outrank the clean one...
+    assert _group_tickers(rendered, "做多排名") == ["REFUSED", "NODATA", "CLEAN"]
+    lines = rendered.splitlines()
+    assert "⛔NO_TRADE" in next(ln for ln in lines if "`REFUSED`" in ln)
+    assert "⚠️降级" in next(ln for ln in lines if "`NODATA`" in ln)
+    # ...but the recommendation goes to the only report neither refused.
+    assert "最强多头" not in next(ln for ln in lines if "`REFUSED`" in ln)
+    assert "最强多头" not in next(ln for ln in lines if "`NODATA`" in ln)
+    assert "最强多头 `CLEAN`" in rendered
+
+    # --allow-degraded lets a degraded report back into the pick; it says
+    # nothing about a NO_TRADE verdict, which stays out.
+    relaxed = rs.render_rank(list(rows.values()), ["REFUSED", "NODATA", "CLEAN"], top=10,
+                             allow_degraded=True)
+    assert "最强多头 `NODATA`" in relaxed
+
+    # Every long refused: no recommendation at all, and the row flags stay.
+    only = [rows["REFUSED"], rows["NODATA"]]
+    rendered = rs.render_rank(only, ["REFUSED", "NODATA"], top=10)
+    assert "最强多头" not in rendered
+    assert "NO_TRADE / 降级" in rendered
 
 
 @pytest.mark.unit

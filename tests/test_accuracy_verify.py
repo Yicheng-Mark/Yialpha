@@ -21,7 +21,7 @@ from yialpha.accuracy import DecisionRecord
 
 
 @pytest.fixture()
-def client(monkeypatch):
+def client(monkeypatch, logs_root):
     monkeypatch.setattr(runner, "registry", runner.TaskRegistry())
     with TestClient(web_app) as test_client:
         yield test_client
@@ -156,9 +156,10 @@ def test_report_aggregates_direction_and_hold(monkeypatch):
     assert report["direction"] == {"n": 4, "hits": 2, "hit_rate": 0.5}
     assert report["hold_n"] == 1
     assert report["hold_mean_return"] == pytest.approx(0.02)
+    # Round-18: each bucket also states how many degraded runs it left out.
     assert report["by_rating"]["Buy"] == {
         "n": 2, "mean_return": pytest.approx(0.025), "directional_n": 2,
-        "hits": 1, "hit_rate": 0.5,
+        "hits": 1, "hit_rate": 0.5, "excluded_degraded": 0,
     }
     assert report["by_ticker"]["C"]["directional_n"] == 0
 

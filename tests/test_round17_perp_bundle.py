@@ -331,7 +331,9 @@ class TestPerpBundleLegs:
         pb._oi_series("BTCUSDT", "2024-01-10", 30)
         ((path, old_params),) = calls
         assert old_params["startTime"] == (
-            _ms("2024-03-08", "12:00:00") - bnc._FUTURES_DATA_RETENTION_DAYS * _DAY_MS
+            _ms("2024-03-08", "12:00:00")
+            - bnc._FUTURES_DATA_RETENTION_DAYS * _DAY_MS
+            + bnc._FUTURES_DATA_RETENTION_SAFETY_MS
         )
         assert old_params["endTime"] == _ms("2024-01-10", "23:59:59")
 

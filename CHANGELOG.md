@@ -565,6 +565,339 @@ Breaking changes within the 0.x line are called out explicitly.
   - `verify-history`, `scoreboard` and the interactive CLI printed file paths
     through Rich, which folded them at the console width and could split the
     file name itself in a narrow terminal. Paths are printed with `soft_wrap`.
+- **The test suite was writing into the developer's real ledger.**
+  `tests/conftest.py` points `ledger_db_path` at a per-test temporary file — in
+  the main thread's context only. The config is a `ContextVar`, and a thread
+  started with a plain `threading.Thread` begins with an empty context, so inside
+  such a worker `get_config()` returned `DEFAULT_CONFIG`: registry flag on,
+  default ledger path. Two warmer tests in `tests/test_round13_binance_regressions.py`
+  ran on a bare thread and appended their fake `TSLAUSDT` exchangeInfo row to
+  `~/.yialpha/ledger/portfolio.db` on every full run — 536 rows on the machine
+  where it was found, 2026-11-22 to 2026-11-29, each recorded as
+  `binance_exchangeinfo` evidence with confidence 1.0 and no tick size, so a
+  point-in-time lookup of `TSLAUSDT` answered from a test fixture — and a
+  thread-local-connection test in `tests/test_round17_ledger.py` opened the same
+  file outright. All three were green, and CI could not see any of it (a
+  runner's home is throwaway). The three threads now start under
+  `copy_context().run`; the guard listed under Added fails the test otherwise.
+- **The test suite was touching the rest of the developer's data home too.**
+  A recorder over one full run found 155 tests reaching `~/.yialpha`. 144 web
+  tests entered the app's lifespan, which creates `store.REPORTS_ROOT` — a
+  module constant resolved from the environment at import — so every
+  `TestClient(app)` whose fixture had not repointed it created
+  `~/.yialpha/logs/reports`. Five `BatchRunner` tests took their run locks under
+  the default `results_dir` (`~/.yialpha/logs/.run_locks`). One built
+  `YiAlphaGraph` without a config, and `__init__` creates the default
+  `data_cache_dir` and `results_dir`. Five more listed the developer's real
+  reports directory through the store. It survived because those directories
+  exist on a dev box, and because the error is swallowed where they do not.
+  Three other web tests passed for the mirror-image reason: `/reports` is
+  mounted at import with the directory `StaticFiles` sees then, so patching
+  `store.REPORTS_ROOT` moved only the lifespan's `mkdir`, and a `/reports`
+  request succeeded only where that import-time directory existed — on a fresh
+  machine it answered 500. The web fixtures now request a shared `logs_root`
+  fixture that repoints the store and rebuilds the mount, the batch tests point
+  `results_dir` at `tmp_path`, and the graph is built with both directories
+  under `tmp_path`.
+- **The guards' record named the wrong frame when the working directory was
+  spelled `c:\…`.** All three conftest guards pick the project frames on the
+  stack with a raw `startswith` against the resolved project root (`C:\…` on
+  Windows). A frame's filename carries the spelling its module was imported
+  by, and the entry `python -m` and pytest put first on `sys.path` is the
+  working directory as the shell spells it — `c:\…` in a VSCode terminal — so
+  from there the package under test was not recognised as project code. The
+  guards still refused every touch; only the record suffered: it named the
+  test, or nothing, instead of the product call that made it, and the record
+  contracts that assert on the product call failed — on every run of the
+  project's `.venv-dev`, and on the baseline interpreter whenever the suite
+  was started from that shell. Every earlier green full run had been started
+  from an upper-case spelling, which is also what a CI runner and a clean copy
+  under `%TEMP%` look like, so none of them could see it. The prefix is now
+  compared the way the platform compares paths (`os.path.normcase`: folded on
+  Windows, exact elsewhere); `TestProjectFrameSpelling` pins the recognition,
+  both exclusions and the record under the other spelling.
+- **A degraded run could still produce a trade ticket and the top ranking.**
+  `scripts/trade_ticket.py` picked the newest complete report and read its rating,
+  its levels and the overlay's action; `scripts/rank_signals.py` did the same. Neither
+  read the overlay's `Tradeability` verdict or the report's `DEGRADED RUN` banner.
+  A report whose overlay said "Tradeability: NO_TRADE (critical_data_missing)" and
+  "Stop-loss not set" still yielded a full leveraged entry ticket with a stop
+  derived from the trader's ATR text, and ranked as the strongest long. Both scripts
+  now refuse such a report — the ticket with the gate's reason, the ranking with a
+  `⛔NO_TRADE` flag that keeps it out of the top pick — and a degraded run is refused
+  the same way unless `--allow-degraded` is passed, in which case the ticket carries
+  the warning in its header and the row is flagged `⚠️降级`.
+- **A past analysis date was judged a data failure.** Yahoo's news feeds hand out
+  only the most recent stories and leave the window filter to this side; for an
+  analysis date further back than they reach (one to two days, measured on
+  2026-12-13) every news call came back empty, was recorded as a core `no_data`
+  sentinel, and `run_robust.py` re-ran the finished analysis three times and
+  exited 1. A Monday-morning run dated Friday hit it every week. When every returned
+  story is dated and the oldest is already newer than the window's end, the vendor
+  now raises `SourceWindowUnavailableError` and the router records a `source_limit`
+  event: listed in the ledger, counted as `source_limit_count`, disclosed as a note
+  in the report, auxiliary for the tradeability gate — and never counted as a core
+  miss. An empty or undated feed stays the plain core miss: a feed that answered
+  nothing has not shown that it is up. The verdict does not depend on the order of
+  the vendor chain: a later vendor's empty feed used to overwrite the first
+  vendor's answer. The live-date path is unchanged.
+- **A malformed date from the model aborted the run.** The news tools cut a date
+  bound to its first ten characters and let anything else reach the vendor, whose
+  `strptime` raised `ValueError` through the tool loop; with the LLM cache on, every
+  retry replayed the same call. Unambiguous shapes are now normalised
+  (`2026/11/13`, `2026.11.13`, `2026-1-3`, timestamps); anything else is answered
+  with `INVALID_ARGUMENT: …` and recorded as a core miss, so a model that corrects
+  the call leaves it recovered and one that never does leaves the run judged on
+  what really happened.
+- **`run_robust.py` reported good runs as failures and retried verdicts that could
+  not change.**
+  - A ticker with surrounding whitespace (`--tickers " NVDAUSDT "`) was handed to the
+    child unstripped while the child strips it, so the parent looked for a report
+    directory that was never named that way: three full-billed attempts, each
+    reported as "exit 0 but no new complete_report.md".
+  - `--reports-root` moved only the lookup, never the child's write root: any value
+    other than the default ended every attempt the same way. The child now receives
+    the same root (`--out`), so the flag means what its help text says. The child
+    always writes `<results root>/reports`, so a reports directory with any other
+    name cannot be honoured; such a value is refused with exit 2 before any child
+    starts (the first version of the fix handed over the parent and billed three
+    attempts for such a name).
+  - The DEGRADED verdict read the newest state log for the date, whoever wrote it:
+    when an attempt's own log write failed, an earlier run's log judged it — a
+    degraded attempt could read clean, a clean one degraded. A log that predates the
+    attempt is now "evidence unavailable", which strict mode retries.
+  - A perpetual that `auto` had run as legacy `crypto` (Yahoo tools, no quote for
+    it) was retried three times for a verdict that cannot change. The reason now
+    names the asset type, the categories that had no data and, for this shape, the
+    flag to pass (`--asset-type crypto_perp`); the run is not retried. Other
+    DEGRADED verdicts are retried as before. "Yahoo has no quote for it" is
+    decided with the market gate's own crypto rule, so every spelling of a
+    whitelisted coin (`BTC`, `BTCUSD`, `BTCUSDT`, `BTC-USD`) counts as known: the
+    first version compared `normalize_symbol(ticker) != ticker`, knew only the
+    spellings that get rewritten, and called Yahoo's own `BTC-USD` unknown to
+    Yahoo — one transient failure and the run stopped with advice to pass
+    `--asset-type crypto_perp`.
+  - Under `--allow-degraded` the summary row showed only the report path, so an
+    accepted degraded run looked like a clean one; the row now carries the reason.
+    `--allow-degraded` also says out loud when an exported
+    `YIALPHA_DATA_VACUUM_POLICY` wins over it.
+  - A relative exported `YIALPHA_RESULTS_DIR` was resolved against the parent's
+    working directory while the child resolves it against the project root; both
+    sides now anchor it to the project root.
+  - The parent looked for reports under the spelling it was given while the child
+    files them under the gate's cleaned spelling (`aapl` vs `AAPL`); on a
+    case-sensitive file system the two never met. The parent now uses the child's
+    spelling, and `BatchRunner` cleans the tickers it is handed (`aapl` and `AAPL`
+    used to be two identities in the report tree and the accuracy report).
+- **The Binance transport under a proxy.** Every call paid a TCP connect, the
+  proxy's CONNECT and a TLS handshake against one 5-second budget, with no retry and
+  a fresh connection each time — about twelve handshakes for one market bundle. On
+  the evening of 2026-11-29 the proxy took 3.4–4.6 seconds for that handshake at
+  times, and seven of nine attempts were judged DEGRADED. The connect budget is 10
+  seconds; `run_robust.py` starts its children with two transport retries and
+  connection reuse unless the operator exported those switches (the package
+  defaults are unchanged, so every other entry point behaves as before); the body is
+  read inside the retried attempt, so a response cut mid-transfer is retried instead
+  of failing on its first occurrence; a request that cannot succeed (a malformed URL,
+  proxy URL or redirect loop) is no longer retried; the shared session carries no
+  cookies between calls. A spent retry budget raises `VendorTransportError` with the
+  last attempt's cause: it used to raise `NoMarketDataError`, which sent the router
+  down its no-data branch and told the analyst the symbol "may be invalid, delisted,
+  not covered" while the ledger lost the real cause.
+- **Binance's error code was attached only to an in-200 error body.** The basis
+  endpoint answers a tokenized-stock perpetual with HTTP 400 and a JSON body
+  (`{"code":-4104,"msg":"Invalid contract type."}`, served as text/plain — checked
+  live on 2026-12-13), so the wrapper's structural message ("no basis data for this
+  symbol") never fired and the analyst saw the bare API error on every run.
+- **The retention clamp sat exactly on the horizon Binance rejects.** The
+  `/futures/data/*` endpoints retain 30 days and answer HTTP 400 `-1130` to a
+  `startTime` older than that; the three places that clamp a wide window into
+  the retained tail (the tool layer's window, the derivatives-stress series,
+  the perp bundle's open-interest leg) all clamped to `now - 30 d` to the
+  millisecond — and the server rejects that value too: six of six live probes
+  on 2026-12-13 with `startTime = now - 30 d` were refused, one second inside
+  the horizon was accepted with all 30 rows, and the client's clock is always
+  a little behind the server's. So every leg that hit the clamp — the perp
+  bundle's open interest on a live run, the long-short and taker tools at a
+  30-day look-back — failed intermittently with "parameter 'startTime' is
+  invalid" (seen in two real analyses that evening, absent from two that
+  afternoon). One clamp (`_futures_retention_start_ms`) now places the start
+  one minute inside the horizon.
+- **A keyless ADL leg degraded every live perpetual run.** `/fapi/v1/adlQuantile` is
+  a signed endpoint; without read-only keys the leg ran anyway, came back
+  "unavailable", and put an optional sentinel on the ledger of every keyless live
+  run, which then always classified `DEGRADED_AUXILIARY`. The leg is now
+  `capability_absent` when no keys are configured, like a tokenized perpetual's
+  missing spot pair, and only runs when it can answer.
+- **A slow leg's timeout label was final.** A perp-bundle leg that crossed
+  `LEG_TIMEOUT_S` but finished before the pool joined was recorded "unavailable",
+  and its sentinel judged the run DEGRADED. The label is now replaced by the leg's
+  real result once the pool has joined.
+- **Sentinel recovery ignored order — for hard errors.** A core error was
+  "recovered" whenever the same method and qualifier had served data anywhere in
+  the run — before or after it, for any ticker, window or query. A vendor that
+  started failing mid-run (a rate limit that began after the first call) raised, was
+  recorded `core_error`, and left no count and no banner. A success now recovers
+  a `core_error` only when it was recorded after it. An empty-window `no_data`
+  miss keeps the membership rule on purpose: the vendor answered and had nothing
+  for that window, analysts ask the same tool for several windows, and counting a
+  second, narrower window that came back empty after a first one that had data
+  degraded every such run (found in the review of the same day). A plain `set` of
+  successes, as older callers and hand-built evidence pass, keeps the membership
+  rule for both.
+- **The decision-time price miss never reached the state log.** The quality block
+  was taken before the fallback price loader ran, and for a perpetual that loader
+  records a core sentinel when the price load fails. The sentinel went into the
+  next run's context instead; the log read clean and `run_robust.py` saw 0. The
+  block is taken after the loader.
+- **The health check misled twice.** Three operator hints (".env not loaded", …)
+  were carried by green checks, and the web UI prints a hint whatever the check's
+  colour. And the news probe added on 2026-11-29 read green for the failure it
+  exists to catch: yfinance hides a JSON decode error by default and returns `[]`,
+  so an HTML error page — the retired-endpoint shape — counted as "the endpoint
+  answered". The setting is off for that one call and restored afterwards; when no
+  ticker can be created the news row is reported red instead of vanishing.
+- **Alpha Vantage's "premium endpoint" was reported as a rate limit.** On a free
+  key `TIME_SERIES_DAILY_ADJUSTED`, `NEWS_SENTIMENT` and `OVERVIEW` answer "This is
+  a premium endpoint" (seen live on 2026-12-13; only the indicator endpoints
+  answer). That is deterministic for the key, and "rate limit exceeded" sent the
+  operator to wait for a reset that never comes. It is now
+  `AlphaVantageNotEntitledError`, a plan notice the router treats like a missing
+  key. The chain tail cannot back up yfinance for prices, news or fundamentals on
+  such a key — `CLAUDE.md` says so now.
+- **A stale cache's age read "0.0 days"** for its first 2.4 hours: every
+  minute-scale cache (news search, the social feeds) reported a 45-minute-old reply
+  as new. Ages are given in minutes, hours or days.
+- **The guards' record named the wrong frame under an 8.3 short name or a junction.**
+  `os.path.normcase` folds case and slashes, nothing else; a checkout entered by
+  either spelling was not recognised as project code, and the conftest's own frames
+  — excluded by comparing their path with `__file__`, which carries the first
+  compile's spelling — were named as the product call. Both sides are now
+  canonicalised with `os.path.realpath`, and the conftest's frames are skipped by
+  namespace identity.
+- **The data guards missed four spellings and several calls.** The data-home
+  guard's cheap substring gate was case-sensitive on a case-insensitive file
+  system, did not know the `\\?\` prefix, and let a relative path after `os.chdir`
+  through; `os.truncate`, `os.utime`, `os.chmod`, `os.link` and `os.symlink` were
+  not wrapped; the ledger guard sat on one function, so a hand-written
+  `sqlite3.connect` was seen by nobody, and it refused `:memory:` and a `file:`
+  URI. All closed (see Added for the child-launch guard).
+- **The web server forgot a run that was still in flight when it restarted.**
+  The lifespan cleared the single slot and nothing remembered the child, so the
+  restarted server accepted the same ticker and date again: two orchestrators ran
+  and billed one analysis, the second waiting in silence for the first one's run
+  lock. At startup, on every submit and on the status request of a task it does
+  not know, the server now probes the batch runner's run locks (a lock that cannot
+  be acquired with a zero timeout is held by another process) and answers 409 for
+  a submit whose own lock name is held. Another ticker, or the same one on
+  another date, is not held back — a terminal run next to the web server was
+  always possible and still is.
+- **The web form's default `auto` sent a Binance contract symbol down the legacy
+  Yahoo track.** `NVDAUSDT` under `auto` reached the child without
+  `--asset-type`, ran against Yahoo, and was judged DEGRADED after three full
+  attempts; `BTCUSDT` was even filed under `BTC-USD`. `POST /api/analyze` now
+  answers 400 for `auto` with a symbol whose compact form ends in `USDT` / `USDC`
+  and asks for `crypto_perp` or `crypto_spot`; the form's ticker hint says so in
+  both languages.
+- **Proxy variables exported as empty strings.** `python-dotenv` never overrides
+  a variable that already exists, even with an empty value, so a shell that
+  exports `HTTP_PROXY=""` sends every vendor call direct and `.env` cannot repair
+  it. Two things now surface it: `proxy_map()` omits empty values (an explicit
+  `{"http": ""}` pinned a direct route on the seven call sites that pass it,
+  where passing nothing lets `requests` fall back to its own lookup), and the
+  health check adds a red row, `proxy variables usable`, when a proxy variable is
+  present and blank while none is usable. The row exists only in that state, so
+  the healthy paths keep their exact row list.
+- **A long-lived web server kept the `.env` it started with.** Rotating the key or
+  switching provider in `.env` had no effect on web-started runs until a restart,
+  and the health page agreed with the stale runs. Before each spawn and before
+  each health call the server re-reads the file and updates the variables it got
+  from it; a value the operator exported is never touched. A key deleted from the
+  file is removed the same way, against the value the server last took from the
+  file; a missing or unreadable file changes nothing.
+- **The reason of a failed run lived only in a log file.** `run_robust.py`
+  reported a crash as `exit 1`, and the web task page showed that and nothing
+  else. On the final attempt the orchestrator's reason now carries the child's
+  last output line, and the web task's error text carries it too.
+- **The orchestrator's summary printed absolute paths from the developer's
+  machine** — which the web task page shows verbatim. Report and log paths are
+  printed relative to the run's results root when they are under it; the result
+  dictionaries keep their absolute values.
+- **Three scripts imported whatever `yialpha` the interpreter had installed.**
+  `run_robust.py`, `trade_ticket.py` and `smoke_structured_output.py` did not
+  anchor to their own project root, so run from another checkout they silently
+  ran another checkout's package (the orchestrator and its `run_batch` child
+  could differ). They now call the shared bootstrap like every other script.
+- **The batch frontends accepted a future analysis date** and paid for the
+  analysts on every attempt before the price staleness guard turned each price
+  call into a core miss. The web endpoint already refused it; `run_robust.py`,
+  `run_batch.py` and `prepare_batch_run` refuse it now with the same words on the
+  same (local-calendar) clock, before any child starts.
+- **The market gate admitted venue-shaped garbage.** The venue branch accepted any
+  non-empty base, so `^USDT`, `=USDT`, `..USDT`, `.USDT` and `A.USDT` passed as
+  crypto, and the bare quote currencies `USDT` / `USDC` passed as US stocks and
+  were then classified crypto. The base has to be alphanumeric, 1–20 characters;
+  the bare quotes are refused as the quote of a pair, not a pair.
+- **A Windows device name could be a ticker.** `NUL`, `CON`, `COM1`, `NUL.USDT`
+  passed the gate and the path-component check; no directory of that name can be
+  created on Windows, so the run was paid for and failed when its report
+  directory was named. Both the gate and `safe_ticker_component` refuse them, on
+  every platform.
+- **Waiting for a run lock was silent and unbounded.** A run lock is held for a
+  whole analysis; another process waiting for it printed nothing. The wait is now
+  reported (a warning at most once every 30 seconds naming the ticker and date,
+  the lock path and the holder, which records itself next to the lock while it
+  holds it) and can be bounded — see Added. A holder whose process no longer
+  runs — killed while holding the lock, which never runs its release — is named
+  as stale instead of being cited as the holder.
+- **The interactive CLI saved reports where no other tool looks.** `yialpha
+  analyze` offered `<cwd>/reports` as the save path; `trade_ticket.py`,
+  `rank_signals.py` and the web read `<results_dir>/reports`. The default is now
+  the shared tree; a typed path still overrides it.
+- **The interactive screen showed no data quality.** The docs tell the reader to
+  judge a run by its `DEGRADED RUN` banner, and `display_complete_report` printed
+  the decision with no trace of it. The banner section `complete_report.md`
+  carries is printed before the decision (nothing for a clean run).
+- **The accuracy report scored degraded runs like clean ones.** `scan_history`
+  ignored the state log's `data_quality` block, so a run that decided without core
+  data counted into the directional hit rate with no marker. Each record carries
+  `core_sentinel_count`; degraded runs are counted under `excluded_degraded`,
+  left out of every aggregate, and stated per rating and per ticker — unless
+  `--include-degraded` scores them.
+- **Small web defects.** A process-launch failure answered a text/plain 500 with
+  no reason (now a JSON 500 with the reason); 500 responses carried no CSP,
+  nosniff or Referrer-Policy header; a task poll that resolved after navigation
+  redrew the task card over the next view and could re-arm its timer; `md()`
+  threw on a non-string report field and left the view on its skeleton; a few
+  counts and the compare chart's series name reached HTML without escaping; the
+  home grid's "latest" run was the last date key by name, so a same-day spot run
+  always beat the perp run whichever ran last (the latest analysis date now wins,
+  and among the venues of one date the run written last — or, when their write
+  times are equal, the last name, as before); the accuracy view said
+  nothing about degraded runs it leaves out (it now states how many, or how many
+  it scored under `--include-degraded`).
+- **The instrument registry grew by about 2 MB per analysis.** Every Binance
+  exchangeInfo warm appended its whole payload to the ledger's
+  `instrument_snapshots` table — about 958 rows per analysis attempt, three
+  quarters of them byte-identical to the row before. A symbol's row is now
+  written only when it differs from its latest stored row on some content
+  column (the payload, or any of the columns derived from it). No point-in-time
+  answer changes its content; an answer whose newest row was a repeat now
+  carries the earlier time at which that content was first seen.
+  `yialpha ledger-compact` reports the repeats a ledger collected before that
+  and, with `--apply`, removes them after writing a copy of the ledger next to
+  it (a failed copy deletes nothing). Without `--apply` the ledger is only
+  opened read-only. No ledger has been compacted with it yet.
+- **`data.binance.vision` downloads kept a 5-second connect budget** after the
+  fapi client's went to 10 s. Behind the same proxy, two legs of a real perp
+  run that had to download their archives (book depth, metrics) came back
+  unavailable with `Read timed out. (read timeout=5)`. The archive host now
+  gets 10 s as well; the 60-second read phase is unchanged.
+- **`scripts/analyze_window.py` had no asset type.** It always took
+  `propagate()`'s default `stock`, so a Binance perp such as `NVDAUSDT` went
+  down the stock pipeline. It takes `--asset-type` now (`stock`, the default;
+  `crypto`, `crypto_spot`, `crypto_perp`). There is no `auto`: it would read a
+  perp symbol as a Yahoo spot coin.
 
 ### Security
 
@@ -592,6 +925,81 @@ Breaking changes within the 0.x line are called out explicitly.
   (in-process plumbing on Windows); the hop to a loopback proxy is not.
   `tests/test_round16_network_guard.py` pins each layer, including the
   proxy hop. `-m integration` remains the opt-out.
+- **A ledger guard for the whole suite** (`tests/conftest.py::LedgerGuard`,
+  autouse): a ledger DB opened outside pytest's temporary directory raises where
+  it is opened — on any thread, read-only or not — and, because every ledger
+  writer is fail-soft, each attempt is also recorded and re-checked at teardown.
+  `tests/test_ledger_guard.py` pins the refusal, the swallowed case, and the
+  bare-thread fallback that caused the leak (see Fixed). As for the network
+  guard, `-m integration` is the opt-out and a child interpreter started by a
+  test is not covered.
+- **A data-home guard for the whole suite** (`tests/conftest.py::DataHomeGuard`,
+  autouse): a directory creation, a directory listing, a file open (read or
+  write) or a mutating `os` call whose path resolves under the developer's real
+  `~/.yialpha` raises where it is made, on any thread while the test is alive,
+  and is re-checked at teardown. It sits at the filesystem level, so it sees what no per-key
+  isolation fixture happens to cover; SQLite opens its own files, which is why
+  the ledger has its own guard, and `stat` is left alone (every import and path
+  check goes through it, and an existence check reads no content).
+  `tests/test_data_home_guard.py` pins each refused operation, the swallowed
+  case and the run-lock leak that motivated it, on a stand-in home under
+  `tmp_path`.
+- **A news probe in preflight** (`yialpha.monitoring.preflight.run_health`, the
+  one implementation behind `scripts/run_baseline.py --preflight` and the web
+  health route). The yfinance check pulled prices only, and prices and news are
+  different Yahoo endpoints. On 2026-11-29 an interpreter whose yfinance release
+  (1.5.2, three months behind the lock) still posted to a news endpoint Yahoo had
+  retired (HTTP 404) passed all ten checks, while every analysis started from it —
+  stock and perpetual alike — stopped at the news analyst, news being a core,
+  fail-closed category. The list now also asks `Ticker.get_news(count=1)`: an
+  exception is red and says that an analysis would stop at the news analyst; an
+  empty list is green only when the endpoint really answered with a story list
+  (since 2026-12-13 the probe turns off yfinance's exception hiding for that one
+  call — see Fixed).
+  `TestRunHealthYfinanceNews` pins the split preflight used to report as fully
+  green — prices fine, news gone.
+- **A child-launch guard for the whole suite** (`tests/conftest.py::ChildLaunchGuard`,
+  autouse). The three guards above are process-wide monkeypatches, and each says so
+  under "Limits": a child interpreter started by a test does not inherit them. That
+  hole was reached on 2026-12-13 — a new test drove `run_robust.py` without
+  stubbing the child launch, and a real `run_batch.py` ran for five minutes against
+  the developer's real data home (thirteen cached LLM responses, refreshed vendor
+  caches, a run lock, one `runs` and four `evidence` rows; all removed again, the
+  ledger from a backup taken first). A `subprocess.Popen` whose command line names
+  `run_batch.py`, `run_robust.py`, `run_baseline.py` or `analyze_window.py` is now
+  refused unless the child's `USERPROFILE` or `HOME` points under pytest's
+  temporary directory — the documented way to run a real entry point from a test —
+  and the attempt is recorded and re-checked at teardown. Everything else is
+  started untouched. `tests/test_round18_regressions.py` pins the refusal, the
+  allowed shape and the record.
+- **`source_limit`, a fourth sentinel kind** (`yialpha.dataflows.quality`): the
+  vendor answered, but its feed cannot reach the requested window
+  (`SourceWindowUnavailableError`, raised by the Yahoo news vendors). Listed and
+  counted on its own (`source_limit_count`), disclosed as a note in
+  `complete_report.md`, auxiliary for the tradeability gate; never part of
+  `core_sentinel_count`, `degraded_count` or the vacuum verdict.
+- **`VendorTransportError`** (`yialpha.dataflows.errors`): a vendor could not be
+  reached and its transport retries ran out. Not a `NoMarketDataError` — nothing
+  says the symbol has no data — so the router keeps it as the chain's error with the
+  cause intact.
+- **`--allow-degraded`** on `scripts/trade_ticket.py` and `scripts/rank_signals.py`:
+  the explicit way to trade or rank a degraded run (see Fixed). Off by default.
+- **`YIALPHA_RUN_LOCK_TIMEOUT_S`** (default `0` = wait as before): a positive
+  value bounds the wait for a run lock; a wait longer than it raises
+  `RunLockTimeoutError`, which the batch runner records as that ticker's failure
+  instead of blocking or crashing. Negative or non-numeric values warn once and
+  fall back to `0`.
+- **`yialpha verify-history --include-degraded`**: score DEGRADED runs (decided
+  without core data) like any other; by default they are excluded from every
+  aggregate and counted under `excluded_degraded`.
+- **`is_reserved_device_name`** (`yialpha.dataflows.symbol_utils`) and
+  `is_future_analysis_date` / `FUTURE_DATE_POLICY` (`yialpha.cli.utils`): the two
+  refusal predicates every entry point shares.
+- **The round-18 web and CLI test files**: `tests/test_round18_web.py` (45 tests,
+  including a stand-in process that holds the real `serialized_run` lock),
+  `tests/test_round18_cli.py` (86 tests).
+- **The round-18 test files**: `tests/test_round18_regressions.py` (83 tests) and,
+  listed above, the web and CLI files.
 - **Drift guards** (`tests/test_round16_packaging_ci.py`): `requirements.lock`
   must satisfy every dependency `pyproject.toml` declares for the scopes the lock
   covers and must stay exactly pinned (CI installed the lock but never validated
@@ -701,6 +1109,59 @@ Breaking changes within the 0.x line are called out explicitly.
   statements, so 90 was a wide cushion. The first green run on GitHub (2026-11-28)
   measured 99.87% of 22,287 statements on each of its three test jobs, and the
   floor now sits at 98: room for about 400 untested statements.
+- **Behaviour that changes with the audit of 2026-12-13.**
+  - `trade_ticket.py` and `rank_signals.py` refuse a report whose overlay says
+    `Tradeability: NO_TRADE`, and one that carries the `DEGRADED RUN` banner unless
+    `--allow-degraded` is passed. A ticket, a ranking row or a "最强多头" pick that
+    used to be produced from such a report is now a refusal.
+  - An analysis for a date further back than Yahoo's news feeds reach is no longer
+    judged DEGRADED and no longer retried; its report carries a note that the news
+    sources could not look back that far.
+  - A perpetual that was run under `auto` and judged DEGRADED is not retried.
+  - `run_robust.py` starts its children with `YIALPHA_BINANCE_HTTP_RETRIES=2` and
+    `YIALPHA_BINANCE_HTTP_KEEPALIVE=true` unless those are exported; the Binance
+    connect budget is 10 seconds (was 5); a spent retry budget surfaces as
+    `VendorTransportError` instead of "no market data for the symbol".
+  - A `core_error` that is followed by no later success of the same basis counts,
+    even when an earlier call of that method had succeeded.
+  - `run_robust.py --reports-root` exits 2 unless the directory is named
+    `reports`.
+  - A live perpetual run without read-only Binance keys no longer records an ADL
+    sentinel and no longer classifies `DEGRADED_AUXILIARY` for it.
+  - The news tools normalise `YYYY/MM/DD`, `YYYY.MM.DD`, non-padded and timestamp
+    forms of a date bound and answer any other shape with `INVALID_ARGUMENT`.
+  - The state log's `data_quality` block has a new `source_limit_count` field and
+    sentinel events of kind `source_limit`; older readers ignore both.
+  - The web answers 409 for a submit whose ticker and date are already running in
+    another process (a run the previous server process started, or one started
+    from a terminal), 400 for `auto` with a symbol ending in `USDT` / `USDC`, and
+    a JSON 500 that names the reason when the child cannot be started. The status
+    request of a task the server does not know says so when such a run is in
+    flight.
+  - `run_robust.py` refuses a date after today and a Windows device name with
+    exit 2 before any child starts; on a crash its final reason reads
+    `exit <rc>: <the child's last line>`; its summary prints paths relative to
+    the results root.
+  - `yialpha analyze` offers `<results_dir>/reports/<TICKER>_<stamp>` as the
+    save path (was `<cwd>/reports/…`) and prints the data-quality section before
+    the decision when the run is degraded.
+  - The accuracy artifact gains `excluded_degraded`, `include_degraded` and
+    `degraded_scored`, an `excluded_degraded` count on every rating and ticker
+    bucket, `core_sentinel_count` on every row, and the outcome value
+    `excluded_degraded`; `scored` no longer counts degraded runs.
+  - A run lock now has a `<lock>.holder` sidecar while it is held (removed on
+    release; a killed holder leaves it behind until the next acquisition) and a
+    warning after every 30 seconds of waiting.
+  - The venue branch of the market gate refuses a non-alphanumeric base and the
+    bare `USDT` / `USDC`; every entry point refuses a Windows device name.
+  - The web's static assets moved to `i18n.js?v=12`, `charts.js?v=9`,
+    `app.js?v=16`.
+- **`httpx2` is a `[dev]` dependency** and the lock gained `httpx2==2.18.1`,
+  `httpcore2==2.18.1` and `truststore==0.10.5`. starlette's `TestClient` deprecates
+  plain `httpx` ("install `httpx2` instead"), so every web-test import from a
+  lock-installed environment warned, and will stop working once the fallback is
+  removed. A fresh install from the lock runs the web tests on `httpx2` with no
+  warning (8252 passed / 3 skipped on Python 3.12).
 - **Behaviour that changes with the follow-ups under Fixed.** An analysis for a
   past date downloads a symbol's price history again when the cache file was
   written on or before that date — once per symbol. An end date that is not a

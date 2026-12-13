@@ -96,6 +96,46 @@ _CRYPTO_QUOTES = ("USDT", "USDC", "USD")
 # per-suffix deny list to maintain.
 _US_STOCK_RE = re.compile(r"^[A-Z]{1,6}(?:[.\-][A-C])?$")
 
+# The base of a crypto-venue symbol: the part of a compact ``<BASE>USDT`` /
+# ``<BASE>USDC`` / ``<BASE>USD`` in front of the quote. Alphanumeric, 1-20
+# characters -- the shape of an actual listing (``BTCUSDT``, ``1000PEPEUSDT``,
+# ``1MBABYDOGEUSDT``). The venue-shape branch of the gate used to accept any
+# non-empty base, so ``^USDT`` / ``..USDT`` / ``A.USDT`` passed as crypto and
+# cost a full set of retries each.
+_VENUE_BASE_RE = re.compile(r"^[A-Z0-9]{1,20}$")
+
+# A bare stablecoin names the QUOTE of a crypto pair, not a pair. ``USDT`` and
+# ``USDC`` used to pass the gate as US stocks (the equity regex is letters
+# only) and were then classified crypto by the auto asset-type rule.
+_BARE_CRYPTO_QUOTES = frozenset({"USDT", "USDC"})
+
+# Windows reserved device names. No file or directory whose stem (the part
+# before the first dot) is one of these can be created on Windows --
+# ``COM1.TXT`` and ``NUL.USDT`` included -- so a run for such a ticker is paid
+# for and then fails when its report / state-log directory is named. Refused
+# on every platform: a report directory of that name must not exist anywhere.
+_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{digit}" for digit in "123456789"}
+    | {f"LPT{digit}" for digit in "123456789"}
+)
+
+
+def is_reserved_device_name(raw: str) -> bool:
+    """Whether ``raw`` names a Windows device once it is a path component.
+
+    True for ``CON``/``PRN``/``AUX``/``NUL`` and ``COM1``-``COM9``/
+    ``LPT1``-``LPT9``, in any case, with or without what follows a dot
+    (``COM1.TXT``, ``NUL.USDT``: Windows reads the stem before the first
+    dot). Checked on every platform and purely syntactically. Digits and
+    dashes elsewhere are fine -- ``3M``, ``BF-B`` and ``BRK.B`` are not device
+    names, and neither is ``COM10``.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    stem = raw.strip().upper().split(".", 1)[0]
+    return stem in _DEVICE_NAMES
+
 # Binance USDT-M lists tokenized US-equity perpetuals (``underlyingType ==
 # "EQUITY"`` in exchangeInfo): the contract tracks a real listed company or
 # ETF, so the underlying's fundamentals ARE analyzable through the normal
@@ -260,7 +300,22 @@ def _gate_deny_reason(s: str) -> str | None:
     (``GOLDUSD``/``XAU-USDT``/``SPX500USDC``, dashed or compact) — the quoted
     form is what brokers actually use and it satisfies the crypto-venue
     suffix check too.
+
+    Two more shapes sit here for the same reason — they would otherwise pass
+    an allow check: a Windows device name (``NUL``, ``COM1``, ``NUL.USDT``)
+    matches the US-stock regex, and the bare quote currencies ``USDT`` /
+    ``USDC`` did too.
     """
+    if is_reserved_device_name(s):
+        return (
+            f"{s} is a reserved Windows device name: a report directory of "
+            "that name cannot be created"
+        )
+    if s in _BARE_CRYPTO_QUOTES:
+        return (
+            f"{s} is the quote currency of a crypto pair, not a pair by itself "
+            f"(pass a base with it, e.g. BTC{s})"
+        )
     if len(s) == 6 and s[:3] in _FOREX_CURRENCIES and s[3:] in _FOREX_CURRENCIES:
         return "spot forex pairs are no longer supported"
     if s in _REMOVED_CFD_ALIASES:
@@ -294,17 +349,19 @@ def is_supported_market(raw: str) -> bool:
           USD/USDT/USDC (``BTC-USD``, ``BTCUSDT``), via
           :func:`is_crypto_symbol`;
       (b) crypto-venue-shaped — a compact (dashes removed) symbol ending in
-          ``USDT``/``USDC``/``USD`` with a non-empty base, or a dashed
-          ``-BTC``/``-ETH`` quote (``ETH-BTC``). These flow down the
-          Binance/Yahoo crypto paths whose underlyings are already
-          US-equity-or-crypto — Binance rejects non-US-equity perp
-          underlyings in the registry — so the shape alone is sufficient;
+          ``USDT``/``USDC``/``USD`` with an alphanumeric base of 1-20
+          characters (:data:`_VENUE_BASE_RE`), or a dashed ``-BTC``/``-ETH``
+          quote (``ETH-BTC``). These flow down the Binance/Yahoo crypto
+          paths whose underlyings are already US-equity-or-crypto — Binance
+          rejects non-US-equity perp underlyings in the registry — so the
+          shape alone is sufficient;
       (c) US-listed equity/ETF — :data:`_US_STOCK_RE` full match.
 
     False otherwise, including spot forex pairs (both halves in
-    :data:`_FOREX_CURRENCIES`), the removed CFD aliases, ``^``/``=``
-    symbols, and non-US exchange suffixes (.SS/.HK/.T/...). Purely
-    syntactic — no network calls.
+    :data:`_FOREX_CURRENCIES`), the removed CFD aliases, the bare quote
+    currencies ``USDT``/``USDC``, Windows device names (``NUL``, ``COM1``),
+    ``^``/``=`` symbols, and non-US exchange suffixes (.SS/.HK/.T/...).
+    Purely syntactic — no network calls.
     """
     if not isinstance(raw, str) or not raw.strip():
         return False
@@ -316,11 +373,13 @@ def is_supported_market(raw: str) -> bool:
         return False
 
     # (b) venue shape. Longest quote first so USDT/USDC are not shadowed by
-    # the USD substring; require a non-empty base so a bare "USDT"/"USD"
-    # does not pass as a pair with no underlying.
+    # the USD substring. "Non-empty base" used to be the whole rule, which
+    # let a bare "USDT" through as a pair with no underlying and read
+    # "^USDT" / "..USDT" / "A.USDT" as crypto; the base now has to have the
+    # shape of a listing.
     compact = s.replace("-", "")
     for quote in _CRYPTO_QUOTES:
-        if compact.endswith(quote) and len(compact) > len(quote):
+        if compact.endswith(quote) and _VENUE_BASE_RE.fullmatch(compact[: -len(quote)]):
             return True
     if s.endswith(("-BTC", "-ETH")) and len(s) > len("-BTC"):
         return True

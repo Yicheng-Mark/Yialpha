@@ -236,7 +236,8 @@ def _map_tickers(
 def preflight(ticker: str) -> int:
     """档 -1：零/近零成本自检——确认 smoke 能跑通（不构造 graph、不调 LLM 图）。
 
-    5 项检查：依赖(含 PySocks) / env+key / 代理端口 / yfinance 实拉 / DeepSeek 探活。
+    6 项检查：依赖(含 PySocks) / env+key / 代理端口 / yfinance 实拉 / yfinance 新闻探活 /
+    DeepSeek 探活。
     DeepSeek 用免费 GET /v1/models（非 chat completion），走 NO_PROXY 直连，零 LLM 成本。
 
     检查逻辑由 yialpha.monitoring.preflight.run_health 单一实现（web 健康页

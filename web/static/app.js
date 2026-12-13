@@ -29,6 +29,10 @@
 
   var view = function () { return document.getElementById("view"); };
   let pollHandle = null;
+  // Bumped by every route(). A task poll that resolves after the user
+  // navigated away compares the copy it took at start against this token and
+  // neither redraws the task card over the next view nor re-arms the timer.
+  let routeToken = 0;
 
   // Shared helpers (single source of truth in common.js).
   var esc = window.YiUtil.escapeHTML;
@@ -127,7 +131,9 @@
   // Render untrusted model/news Markdown to inert, allowlisted HTML. If either
   // dependency is unavailable or rejects the input, fail closed to plain text.
   function md(text) {
-    const t = (text || "").trim();
+    // A non-string field (a number, a null) is rendered as its text; the old
+    // `(text || "").trim()` threw on it and left the view on the skeleton.
+    const t = String(text == null ? "" : text).trim();
     if (!t) return "";
     if (!window.marked || !window.DOMPurify || typeof window.DOMPurify.sanitize !== "function") {
       return esc(t);
@@ -172,6 +178,7 @@
   }
 
   function route() {
+    routeToken += 1;
     stopPoll();
     if (window.YiCharts) YiCharts.disposeAll(); // clear charts from previous view
     const raw = location.hash.replace(/^#/, "");
@@ -558,9 +565,9 @@
     const rows = (dq.sentinels || []).map(e =>
       `<li><code>${esc(e.method || "")}</code> <span class="muted">(${esc(e.kind || "")})</span> ${esc(e.detail || "")}</li>`).join("");
     const parts = [];
-    if (core) parts.push('<span aria-hidden="true">⚠ </span>' + t("dq_core").replace("{n}", core));
-    if (stale) parts.push(t("dq_stale").replace("{n}", stale));
-    if (opt) parts.push(t("dq_optional").replace("{n}", opt));
+    if (core) parts.push('<span aria-hidden="true">⚠ </span>' + t("dq_core").replace("{n}", () => esc(core)));
+    if (stale) parts.push(t("dq_stale").replace("{n}", () => esc(stale)));
+    if (opt) parts.push(t("dq_optional").replace("{n}", () => esc(opt)));
     return `<div class="dq-banner${core ? " dq-degraded" : ""}" role="alert">
       <div class="dq-title">${parts.join("<br>")}</div>
       ${rows ? `<ul class="dq-list">${rows}</ul>` : ""}
@@ -870,7 +877,7 @@
     const row = (label, c) => `
       <tr>
         <th>${esc(String(label))}${c.below_v3_min_samples ? " ⚠" : ""}</th>
-        <td>${c.n}</td>
+        <td>${esc(c.n)}</td>
         <td>${pct(c.directional_accuracy)}</td>
         <td>${num(c.brier_score)}</td>
         <td>${num(c.log_loss)}</td>
@@ -957,9 +964,9 @@
     const row = (label, b) => `
       <tr>
         <th>${esc(label)}</th>
-        <td>${b.n}</td>
+        <td>${esc(b.n)}</td>
         <td>${sgn(b.mean_return)}</td>
-        <td>${b.directional_n}</td>
+        <td>${esc(b.directional_n)}</td>
         <td>${b.directional_n ? pct(b.hit_rate) : "—"}</td>
       </tr>`;
 
@@ -971,15 +978,24 @@
     const holdLine = data.hold_n
       ? "<p>" + t("accuracy_hold").replace("{n}", data.hold_n).replace("{ret}", sgn(data.hold_mean_return)) + "</p>"
       : "";
+    // Degraded runs (decided without core data) are left out of every
+    // aggregate unless the report was built with --include-degraded. Said
+    // where the counts are, or the exclusion is invisible here (round-18).
+    const degradedLine = data.excluded_degraded
+      ? '<p class="muted">' + esc(t("accuracy_degraded").replace("{n}", data.excluded_degraded)) + "</p>"
+      : data.degraded_scored
+        ? '<p class="muted">' + esc(t("accuracy_degraded_scored").replace("{n}", data.degraded_scored)) + "</p>"
+        : "";
 
     view().innerHTML = `
       <p><a href="#/" class="muted">${t("common_back")}</a></p>
       <h1 class="page-title">${t("accuracy_title")}</h1>
       <p class="page-sub">${t("accuracy_sub")}</p>
       <p class="muted">${esc(scanned)} · ${esc(t("accuracy_generated"))}: ${esc(data.generated_at || "—")}</p>
+      ${degradedLine}
       <div class="card">
         <div class="subhead">${t("accuracy_direction")}</div>
-        <p><strong>${d.hits || 0}/${d.n || 0} (${pct(d.hit_rate)})</strong></p>
+        <p><strong>${esc(d.hits || 0)}/${esc(d.n || 0)} (${pct(d.hit_rate)})</strong></p>
         ${holdLine}
       </div>
       <div class="cmp-table-wrap">
@@ -1085,6 +1101,17 @@
   const TASK_FULL_S = 540;
 
   async function renderTask(taskId) {
+    // The token this view started under. onThisTask() is false once a newer
+    // route() ran (token) or the hash already points elsewhere (parsed the
+    // way route() parses it: the hashchange event that will re-route may
+    // still be queued). From then on the next view owns the screen and the
+    // timer, and a poll that was in flight must neither draw nor re-arm.
+    const token = routeToken;
+    const onThisTask = () => {
+      if (token !== routeToken) return false;
+      const parts = location.hash.replace(/^#/, "").split("/").filter(Boolean);
+      return parts[0] === "task" && tryDecode(parts[1]) === taskId;
+    };
     const draw = (st) => {
       const statusKey = { running: "task_status_running", done: "task_status_done",
         error: "task_status_error", pending: "task_status_running" }[st.status] || "task_status_running";
@@ -1127,11 +1154,13 @@
     const poll = async () => {
       try {
         const st = await fetchJSON(`/api/tasks/${encodeURIComponent(taskId)}`);
+        if (!onThisTask()) return st.status; // navigated away while the request was in flight
         draw(st);
         if (st.status === "done") { stopPoll(); /* report_url shown, user clicks */ }
         else if (st.status === "error") { stopPoll(); }
         return st.status;
       } catch (e) {
+        if (!onThisTask()) return "error"; // the next view keeps its own timer and screen
         stopPoll();
         renderError(e);
         return "error";
@@ -1145,7 +1174,7 @@
     // returned done/error (stopPoll had just cleared it), firing one extra
     // /api/tasks request per finished task.
     const firstStatus = await poll();
-    if (firstStatus === "running") pollHandle = setInterval(poll, 4000);
+    if (firstStatus === "running" && onThisTask()) pollHandle = setInterval(poll, 4000);
   }
 
   // ----------------------------- health -----------------------------------

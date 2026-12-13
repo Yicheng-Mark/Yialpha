@@ -11,7 +11,7 @@ from dateutil.relativedelta import relativedelta
 
 from .config import get_config
 from .disk_cache import cached_or_fetch, vendor_cache_dir
-from .errors import NoMarketDataError
+from .errors import NoMarketDataError, SourceWindowUnavailableError
 from .stockstats_utils import yf_retry
 from .symbol_utils import normalize_symbol
 from .utils import current_pit_end
@@ -144,6 +144,39 @@ def _in_news_window(pub_date, start_dt, end_dt) -> bool:
     return end_dt >= datetime.now() - relativedelta(days=1)
 
 
+def _window_miss(
+    symbol: str,
+    canonical: str,
+    end_dt: datetime,
+    returned: list[datetime],
+    miss_detail: str,
+    fetched: int,
+) -> NoMarketDataError:
+    """The typed soft-miss for "nothing in the window".
+
+    Both Yahoo news endpoints hand out only the ``N`` most recent stories and
+    leave the window filter to this side. When every story returned is dated
+    and the oldest is already NEWER than the window's end, the feed cannot
+    hold the window at all — the source does not look back that far, which is
+    a :class:`SourceWindowUnavailableError` (the router records a source
+    limit, not a core miss). Anything else stays the plain no-data miss: no
+    dated story to judge by, a story without a date, or stories that are
+    older than the window. A feed that answers an empty or undated list has
+    not shown that it is healthy, so it is never declared one.
+    """
+    window_end = end_dt + relativedelta(days=1)
+    if fetched and len(returned) == fetched and min(returned) > window_end:
+        oldest = min(returned)
+        return SourceWindowUnavailableError(
+            symbol, canonical,
+            # The plain miss's wording first (callers match on it), then why.
+            f"{miss_detail} — the source only carries the most recent stories "
+            f"({len(returned)} returned, the oldest published "
+            f"{oldest:%Y-%m-%d %H:%M} UTC)",
+        )
+    return NoMarketDataError(symbol, canonical, miss_detail)
+
+
 def get_news_yfinance(
     ticker: str,
     start_date: str,
@@ -195,9 +228,12 @@ def get_news_yfinance(
 
         news_str = ""
         filtered_count = 0
+        returned: list[datetime] = []
 
         for article in news:
             data = _extract_article_data(article)
+            if data["pub_date"] is not None:
+                returned.append(_to_naive_utc(data["pub_date"]))
 
             # Keep only articles within the requested window (look-ahead safe).
             if not _in_news_window(data["pub_date"], start_dt, end_dt):
@@ -214,9 +250,10 @@ def get_news_yfinance(
         if filtered_count == 0:
             # Same soft-miss contract: the symbol may simply be covered by
             # the next vendor in the chain for this window.
-            raise NoMarketDataError(
-                ticker, canonical,
+            raise _window_miss(
+                ticker, canonical, end_dt, returned,
                 f"no yfinance news within {start_date}..{end_date}",
+                fetched=len(news) if isinstance(news, list) else 0,
             )
 
         return f"## {ticker}{resolved} News, from {start_date} to {end_date}:\n\n{news_str}"
@@ -273,6 +310,8 @@ def get_global_news_yfinance(
 
     all_news = []
     seen_titles = set()
+    returned: list[datetime] = []
+    fetched = 0
 
     try:
         # Date range BEFORE accumulating (round-11): the per-query candidates
@@ -293,6 +332,9 @@ def get_global_news_yfinance(
                 # ACCUMULATION (round-11): an out-of-window candidate must not
                 # consume the ``limit`` quota.
                 data = _extract_article_data(article)
+                fetched += 1
+                if data["pub_date"] is not None:
+                    returned.append(_to_naive_utc(data["pub_date"]))
                 if not _in_news_window(data["pub_date"], start_dt, curr_dt):
                     continue
                 # Titleless flat entries carry no signal ("No title" is the
@@ -315,9 +357,10 @@ def get_global_news_yfinance(
             # Typed soft-miss (same contract as get_news_yfinance): nothing
             # in-window (or nothing at all) must reach the router's vendor
             # chain, not count as a successful fetch that masks the fallback.
-            raise NoMarketDataError(
-                curr_date, curr_date,
+            raise _window_miss(
+                curr_date, curr_date, curr_dt, returned,
                 f"no yfinance global news within {start_date}..{curr_date}",
+                fetched=fetched,
             )
 
         # Render reuses the extraction results accumulated above — the old

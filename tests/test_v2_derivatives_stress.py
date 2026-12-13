@@ -328,8 +328,11 @@ def test_futures_data_start_clamped_to_retention_window(monkeypatch):
     for path in _FUTURES_DATA_STRESS_PATHS:
         params = cap.params_for(path)
         assert params["endTime"] == end_ms  # NOT dragged to now — PIT intact
-        # Head anchored on NOW (the server's horizon), not on the past end.
-        assert params["startTime"] == now_ms - retention_ms
+        # Head anchored on NOW (the server's horizon), not on the past end —
+        # and one minute inside it (at the horizon the server says -1130).
+        assert params["startTime"] == (
+            now_ms - retention_ms + bn._FUTURES_DATA_RETENTION_SAFETY_MS
+        )
         assert params["startTime"] > end_ms - retention_ms  # the round-9 bug
         # The endpoint hard-rejects (400 -1130) a span beyond retention.
         assert params["endTime"] - params["startTime"] <= retention_ms
@@ -383,10 +386,13 @@ def test_futures_data_end_clamped_to_now_when_local_date_leads_utc(monkeypatch):
         params = cap.params_for(path)
         assert params["endTime"] == now_ms  # clamped off the future end-of-day
         assert params["endTime"] < end_ms
-        assert params["startTime"] == now_ms - retention_ms
-        # Exactly the retention horizon: wide enough for 30 daily rows, never
-        # wide enough to trip the 400 -1130 span rejection.
-        assert params["endTime"] - params["startTime"] == retention_ms
+        assert params["startTime"] == (
+            now_ms - retention_ms + bn._FUTURES_DATA_RETENTION_SAFETY_MS
+        )
+        # Just inside the retention horizon: wide enough for 30 daily rows,
+        # never at the edge that trips the 400 -1130 rejection.
+        span = params["endTime"] - params["startTime"]
+        assert retention_ms - 3_600_000 <= span < retention_ms
 
     # The clamp is scoped to the two retention-limited series: funding and
     # taker keep the PIT ``end_ms`` anchor they had before.

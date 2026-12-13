@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 # Windows 控制台默认 GBK，打印 emoji/中文会触发 UnicodeEncodeError；强制 utf-8。
 for _stream in (sys.stdout, sys.stderr):
@@ -30,9 +31,30 @@ for _stream in (sys.stdout, sys.stderr):
         with __import__("contextlib").suppress(AttributeError, ValueError):
             _reconfigure(encoding="utf-8", errors="replace")
 
+# 本脚本自己的目录进 sys.path（``import _bootstrap`` 用：直接运行时 sys.path[0]
+# 就是它，但 spec_from_file_location 加载时不会自动加），再由共享 bootstrap 把
+# **本检出**的项目根插到最前。此前这里没有锚定：从另一份检出运行时
+# ``import yialpha`` 静默落到解释器里已安装（editable）的那一份，父进程与
+# run_batch 子进程可能跑的是两个版本的包。
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import _bootstrap  # noqa: E402
+
+_bootstrap.bootstrap()  # 项目根 sys.path + UTF-8 控制台（Windows GBK）
+
 # noqa: E402 — imports follow the UTF-8 reconfigure guard above; reordering would
 # re-introduce UnicodeEncodeError when printing ❌/✅/中文 on a GBK Windows console.
-from yialpha.cli.utils import is_canonical_ymd  # noqa: E402
+from yialpha.cli.utils import (  # noqa: E402
+    FUTURE_DATE_POLICY,
+    is_canonical_ymd,
+    is_future_analysis_date,
+)
+from yialpha.dataflows.symbol_utils import (  # noqa: E402
+    is_crypto_symbol,
+    is_reserved_device_name,
+)
 from yialpha.dataflows.utils import safe_ticker_component  # noqa: E402
 from yialpha.logging_config import setup_logging  # noqa: E402
 
@@ -51,9 +73,9 @@ import threading  # noqa: E402
 import time  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa: E402
 from datetime import datetime  # noqa: E402
-from pathlib import Path  # noqa: E402
 
-# Allow running as `python scripts/run_robust.py` without an editable install.
+# The child's cwd and the anchor for a relative results dir; the sys.path side
+# of "run without an editable install" is ``_bootstrap.bootstrap()`` above.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 IS_WINDOWS = os.name == "nt"
@@ -176,6 +198,15 @@ def _parse_args() -> argparse.Namespace:
     # accepts exactly what it accepts.
     if not is_canonical_ymd(opts.date):
         p.error(f"--date must be YYYY-MM-DD (got {opts.date!r})")
+    # Round-18: a date after today is a usage error here, before any child
+    # starts. The web endpoint already refuses it (web/app.py, ``api_analyze``:
+    # ``analysis_date > datetime.now().date()`` → "analysis date cannot be in
+    # the future"); this parent used to accept it and pay for the analysts on
+    # every attempt before the price staleness guard turned each price call
+    # into a core no-data sentinel. Same predicate, same clock, same wording
+    # (yialpha.cli.utils.is_future_analysis_date).
+    if is_future_analysis_date(opts.date):
+        p.error(f"--date {opts.date}: {FUTURE_DATE_POLICY}")
     # Round-17 follow-up: each ticker becomes part of a log file name
     # (robust_<ticker>_<stamp>_a<n>.log). A path separator in it turned into a
     # spawn failure ("a/b"), and on Windows "BTC:USDT" wrote the log into an
@@ -186,6 +217,16 @@ def _parse_args() -> argparse.Namespace:
             safe_ticker_component(t.strip())
         except ValueError as exc:
             p.error(f"--tickers entry {t!r} is not a usable ticker: {exc}")
+        # Round-18: a Windows device name (NUL, CON, COM1, NUL.USDT, ...) is a
+        # usable path component for safe_ticker_component, but no directory of
+        # that name can be created on Windows -- the run is paid for and then
+        # fails when its report / state-log directory is named.
+        if is_reserved_device_name(t):
+            p.error(
+                f"--tickers entry {t!r} is not a usable ticker: reserved "
+                "Windows device name; a report directory of that name cannot "
+                "be created"
+            )
     # Quality gate is ON by default now: the only way back to the old
     # "accept a degraded report" semantics is the explicit --allow-degraded
     # escape hatch. (--require-data-quality stays accepted as a no-op for
@@ -220,7 +261,24 @@ def _parse_args() -> argparse.Namespace:
             f"(each ticker is run once)",
             file=sys.stderr, flush=True,
         )
-    opts.tickers = unique
+    # Surrounding whitespace is dropped here (2026-12-13): the child strips the
+    # ticker before it names a report directory, so ``--tickers " NVDAUSDT "``
+    # filed every report under ``NVDAUSDT_…`` while this parent looked for
+    # `` NVDAUSDT _…`` — three full-billed attempts, each reported as
+    # "exit 0 but no new complete_report.md".
+    opts.tickers = [t.strip() for t in unique]
+    # ``--reports-root`` moves the run by handing the child the PARENT of the
+    # reports directory (``run_batch --out``), and the child always writes
+    # ``<results root>/reports``. A reports directory with any other name
+    # therefore cannot be honoured: the child would write next to it and the
+    # parent would look inside it — three billed attempts, each reported as
+    # "exit 0 but no new complete_report.md" (the same trap the flag had
+    # before 2026-12-13, for a different reason). Refuse it up front.
+    if Path(opts.reports_root).expanduser().name.lower() != "reports":
+        p.error(
+            f"--reports-root must be a directory named 'reports' (its parent "
+            f"becomes the run's results root); got {opts.reports_root!r}"
+        )
     return opts
 
 
@@ -233,29 +291,26 @@ def _reports_root(reports_root: str) -> Path:
 def _states_root() -> Path:
     """Where the CHILD actually writes ``<TICKER>/YiAlphaStrategy_logs``.
 
-    Resolution order: this process's ``YIALPHA_RESULTS_DIR`` if exported
-    (used VERBATIM — an exported value is the operator's own resolution
-    semantics, relative or not); otherwise the project ``.env``'s value for
-    the same var (parsed read-only via ``dotenv_values`` — the child runs
-    ``load_dotenv(usecwd=True)`` with cwd=_PROJECT_ROOT, so an .env-only
-    value is what the child actually writes to; the parent used to fall
-    straight to the ``~/.yialpha/logs`` default and read quality evidence
-    from the wrong root); otherwise ``~/.yialpha/logs``. Independent of any
-    ``--reports-root`` override, which only redirects report DISCOVERY.
-    With the default flags this equals ``reports_root.parent`` (byte-
-    identical to the old anchoring); with an override it stays pinned to
-    the run that was just executed.
+    Resolution order: this process's ``YIALPHA_RESULTS_DIR`` if exported;
+    otherwise the project ``.env``'s value for the same var (parsed read-only
+    via ``dotenv_values`` — the child runs ``load_dotenv(usecwd=True)`` with
+    cwd=_PROJECT_ROOT, so an .env-only value is what the child actually
+    writes to; the parent used to fall straight to the ``~/.yialpha/logs``
+    default and read quality evidence from the wrong root); otherwise
+    ``~/.yialpha/logs``. Independent of any ``--reports-root`` override,
+    which only redirects report DISCOVERY (``_run_one_ticker`` decides where
+    the child writes and passes that root in). With the default flags this
+    equals ``reports_root.parent`` (byte-identical to the old anchoring);
+    with an override it stays pinned to the run that was just executed.
 
-    Round-11 remediation: a RELATIVE ``.env`` value anchors to
-    ``_PROJECT_ROOT`` — the resolution-equivalent of the child's
-    ``load_dotenv(usecwd=True)`` with cwd=_PROJECT_ROOT (the child's
-    ``Path("logs")`` resolves against ITS cwd). The old parent resolved it
-    against its OWN cwd, so starting run_robust from another directory made
-    the parent read quality evidence from a different tree than the child
-    wrote.
+    A RELATIVE value — from ``.env`` or exported — anchors to
+    ``_PROJECT_ROOT``: the child's ``Path("logs")`` resolves against ITS cwd,
+    and this parent fixes that cwd to _PROJECT_ROOT. (Round-11 anchored only
+    the .env-derived value; an exported one was taken verbatim and resolved
+    against the parent's own cwd, so launching run_robust from another
+    directory had the parent read a tree the child never wrote to.)
     """
     val = os.getenv("YIALPHA_RESULTS_DIR")
-    from_dotenv = False
     if not val:
         try:
             from dotenv import dotenv_values
@@ -263,7 +318,6 @@ def _states_root() -> Path:
             val = dotenv_values(_PROJECT_ROOT / ".env").get(
                 "YIALPHA_RESULTS_DIR"
             ) or ""
-            from_dotenv = True
         except (ImportError, OSError):
             # python-dotenv absent or .env unreadable — behave exactly like
             # the old parent (the child still resolves it itself).
@@ -271,7 +325,13 @@ def _states_root() -> Path:
     if not val:
         return Path.home() / ".yialpha" / "logs"
     resolved = Path(val)
-    if from_dotenv and not resolved.is_absolute():
+    if not resolved.is_absolute():
+        # A relative value — exported or from .env — is resolved by the child
+        # against ITS cwd, and this parent fixes that cwd to _PROJECT_ROOT.
+        # An exported relative value used to be taken verbatim and resolved
+        # against the parent's own cwd, so launching run_robust from another
+        # directory had the parent read a tree the child never wrote to
+        # (2026-12-13: every attempt "exit 0 but no new complete_report.md").
         return (_PROJECT_ROOT / resolved).resolve()
     return resolved
 
@@ -329,8 +389,18 @@ def _find_new_report(reports_root: Path, ticker: str, pre_mtime: float) -> Path 
 _USAGE_ERROR_EXIT = 2
 
 
+#: The two lines the orchestrator itself writes at the top of every child log
+#: (the command echo and the run parameters). They are not the child's output.
+_LOG_HEADER_PREFIXES = ("$ ", "# cwd=")
+
+
 def _last_log_line(log_path: Path, limit: int = 200) -> str:
-    """子进程日志里最后一行非空文本（截到 ``limit`` 个字符）；读不到则空串。"""
+    """子进程日志里最后一行非空文本（截到 ``limit`` 个字符）；读不到则空串。
+
+    编排器自己写在日志开头的两行（``$ <命令>`` / ``# cwd=…``）不算子进程的输出：
+    子进程一行都没打就崩了的时候，最后一行非空文本就是这两行，把它当成「原因」
+    会误导——这种情况返回空串，调用方印 ``see log``。
+    """
     try:
         with open(log_path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -339,7 +409,7 @@ def _last_log_line(log_path: Path, limit: int = 200) -> str:
     except OSError:
         return ""
     for line in reversed(tail.decode("utf-8", errors="replace").splitlines()):
-        if line.strip():
+        if line.strip() and not line.startswith(_LOG_HEADER_PREFIXES):
             return line.strip()[:limit]
     return ""
 
@@ -368,15 +438,9 @@ def _core_sentinel_count(
     attempt read None and strict mode burned all retries on phantom DEGRADED
     verdicts despite clean reports.
     """
-    candidates = sorted(
-        (states_root / ticker / "YiAlphaStrategy_logs").glob(
-            f"full_states_log_{date}*.json"
-        ),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
-    )
-    if not candidates:
+    log = _newest_states_log(states_root, ticker, date)
+    if log is None:
         return None
-    log = candidates[-1]
     try:
         data = json.loads(log.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -384,6 +448,97 @@ def _core_sentinel_count(
     block = data.get("data_quality") or {}
     count = block.get("core_sentinel_count")
     return count if isinstance(count, int) else None
+
+
+#: Directory (under ``<results>/<TICKER>/``) the graph writes its state logs to.
+_LOG_DIR = "YiAlphaStrategy_logs"
+
+
+def _newest_states_log(states_root: Path, ticker: str, date: str) -> Path | None:
+    """该 (ticker, date) 最新的一份 ``full_states_log_<date>*.json``；没有则 None。
+
+    文件名带 venue 后缀（perp / spot 各一份），所以按 glob 取 mtime 最新的。
+    mtime 打平时取文件名靠后的那个——glob 的遍历顺序属于文件系统（NTFS 按
+    名字、ext4 两者都不是），不拿它定胜负。
+    """
+    best: Path | None = None
+    best_key: tuple[float, str] | None = None
+    for p in (states_root / ticker / _LOG_DIR).glob(f"full_states_log_{date}*.json"):
+        try:
+            key = (p.stat().st_mtime, p.name)
+        except OSError:
+            continue
+        if best_key is None or key > best_key:
+            best, best_key = p, key
+    return best
+
+
+def _newest_log_mtime(states_root: Path, ticker: str, date: str) -> float:
+    """该 (ticker, date) 最新状态日志的 mtime（没有日志则 0.0）。"""
+    log = _newest_states_log(states_root, ticker, date)
+    try:
+        return log.stat().st_mtime if log is not None else 0.0
+    except OSError:
+        return 0.0
+
+
+def _read_run_profile(states_root: Path, ticker: str, date: str) -> dict:
+    """这次运行解析到的资产类别，和核心数据没拿到的类目——给 DEGRADED 的提示用。
+
+    读的是与 :func:`_core_sentinel_count` 同一份日志；读不到、解析不了或结构
+    不对时返回空 dict（调用方就不出提示，行为与今天一致）。
+    """
+    log = _newest_states_log(states_root, ticker, date)
+    if log is None:
+        return {}
+    try:
+        data = json.loads(log.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    events = (data.get("data_quality") or {}).get("sentinels") or []
+    methods = sorted({
+        str(e.get("method")) for e in events
+        if isinstance(e, dict) and e.get("kind") in ("no_data", "core_error")
+    })
+    return {"asset_type": data.get("asset_type"), "methods": methods}
+
+
+def _degraded_hint(profile: dict, ticker: str) -> tuple[str, bool]:
+    """(提示文本, 是否确定性失败——重跑结果相同)。
+
+    ``auto`` 永远不会解析出 ``crypto_perp`` / ``crypto_spot``：没带
+    ``--asset-type`` 的 ``NVDAUSDT`` 这类 Binance 永续会按旧赛道 ``crypto``
+    （Yahoo 工具）跑，而 Yahoo 根本没有它的行情——价格类目全是核心哨兵，
+    每次尝试都 DEGRADED，重试只是把同样的失败再跑两遍（2026-11-29 实测：
+    两个 ticker 各白跑 3 次）。认出这个形状就不再重试，并说清楚该带哪个参数。
+    「Yahoo 有它的行情」用闸门自己的币种规则判（``is_crypto_symbol``：
+    白名单里的币，任何拼写——``BTC`` / ``BTCUSD`` / ``BTCUSDT`` / ``BTC-USD``）。
+    此前这里写的是 ``normalize_symbol(ticker) != ticker``：它只认出会被改写
+    的拼写，于是 ``BTC-USD`` / ``ETH-USD``（Yahoo 自己的写法）被当成「Yahoo
+    没有它」，一次瞬时失败就不重试，还提示该加 ``--asset-type crypto_perp``。
+    """
+    asset_type = str(profile.get("asset_type") or "")
+    methods = [str(m) for m in profile.get("methods") or []]
+    if not asset_type:
+        return "", False
+    try:
+        yahoo_knows_it = is_crypto_symbol(ticker)
+    except Exception:  # noqa: BLE001 -- a hint must never break the verdict
+        yahoo_knows_it = True
+    if asset_type == "crypto" and not yahoo_knows_it and "get_stock_data" in methods:
+        return (
+            f"{ticker} 按资产类别 crypto（Yahoo 工具）运行：没带 --asset-type，"
+            "而 auto 不会解析出 crypto_perp / crypto_spot，Yahoo 也没有它的行情。"
+            "Binance 永续请加 --asset-type crypto_perp（现货 crypto_spot）；"
+            "同样的原因重跑结果相同",
+            True,
+        )
+    parts = [f"资产类别 {asset_type}"]
+    if methods:
+        parts.append("没拿到数据的类目: " + ", ".join(methods))
+    return "；".join(parts), False
 
 
 def _kill_tree(pid: int) -> bool:
@@ -511,11 +666,72 @@ def _apply_robust_llm_cache(child_env: dict, no_llm_cache: bool) -> None:
         child_env.setdefault("YIALPHA_LLM_CACHE", "true")
 
 
+def _same_dir(a: Path, b: Path) -> bool:
+    """两个路径指向同一目录吗（展开 ~、解析、按平台折叠大小写）。"""
+    try:
+        left = os.path.normcase(str(a.expanduser().resolve()))
+        right = os.path.normcase(str(b.expanduser().resolve()))
+    except OSError:
+        return False
+    return left == right
+
+
+def _run_results_root(reports_root: str | Path) -> Path:
+    """本次运行的结果根目录：报告在它下面的 ``reports/``，robust 日志在 ``robust/``。
+
+    与 ``_run_one_ticker`` 同一条规则：默认 ``--reports-root`` 时就是
+    ``_states_root()``；指到别处时子进程跟着写过去（``--out``），根目录变成该
+    路径的上一级。只用来决定摘要行怎么印路径，不建目录。
+    """
+    root = Path(reports_root).expanduser()
+    default_states = Path(_states_root())
+    return default_states if _same_dir(root, default_states / "reports") else root.parent
+
+
+def _display_path(path: str | Path | None, root: Path) -> str:
+    """摘要行里印的路径：在 ``root`` 之下印相对路径，否则原样。
+
+    摘要表会原样显示在网页任务页上，开发机的绝对路径对读的人没有意义。
+    ``result["report_path"]`` / ``result["log_path"]`` 保持绝对值不变——只有印
+    出来的这一行变。
+    """
+    text = str(path)
+    if path is None:
+        return text
+    try:
+        relative = Path(text).expanduser().resolve().relative_to(
+            root.expanduser().resolve()
+        )
+    except (OSError, ValueError):
+        return text
+    return relative.as_posix() if relative.parts else text
+
+
+def _lookup_ticker(ticker: str) -> str:
+    """子进程落盘时使用的拼写：``require_supported_market`` 的清洗规则
+    （去空白、转大写、去掉结尾的 ``+``）——``BatchRunner.run`` 用同一条规则
+    命名报告目录和状态日志目录。本编排器把用户的原拼写交给子进程、自己按
+    清洗后的拼写去找产物，两边在大小写敏感的文件系统上才对得上。"""
+    return ticker.strip().upper().rstrip("+")
+
+
 def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
     """单 ticker 的「启动子进程 → 看门狗 → 杀/重试」循环。返回结果 dict。"""
     reports_root = _reports_root(opts.reports_root)
     log_dir = reports_root.parent / "robust"
     log_dir.mkdir(parents=True, exist_ok=True)
+    # 子进程写在哪、本进程就去哪找。默认两者一致；``--reports-root`` 指到别处
+    # 时子进程也跟着写过去（2026-12-13 之前只改了「找」的位置：子进程仍写
+    # 默认目录，每次尝试都以 "exit 0 but no new complete_report.md" 收场，
+    # 白跑满 --max-attempts）。
+    default_states = Path(_states_root())
+    child_results_override: list[str] = []
+    if _same_dir(reports_root, default_states / "reports"):
+        states_root = default_states
+    else:
+        states_root = reports_root.parent
+        child_results_override = ["--out", str(states_root)]
+    lookup = _lookup_ticker(ticker)
 
     result = {
         "ticker": ticker,
@@ -536,7 +752,7 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
         "--workers",
         "1",
         "--no-progress",
-    ]
+    ] + child_results_override
     # Only forward --asset-type when explicitly set, so a normal run's cmd_base
     # stays byte-identical to the historical watchdog contract (no extra argv).
     if getattr(opts, "asset_type", None):
@@ -551,7 +767,10 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
         if _abort.is_set():
             break  # Ctrl+C during a prior attempt: stop launching fresh children
         result["attempts"] = attempt
-        pre_mtime = _complete_mtime(reports_root, ticker)
+        pre_mtime = _complete_mtime(reports_root, lookup)
+        # 本次尝试之前该 (ticker, date) 最新状态日志的 mtime：之后没有更新的日志
+        # 落盘，磁盘上留的就是更早那次运行的证据，不能拿来给这次尝试定级。
+        pre_log_mtime = _newest_log_mtime(states_root, lookup, date)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         log_path = log_dir / f"robust_{ticker}_{stamp}_a{attempt}.log"
         result["log_path"] = log_path
@@ -566,11 +785,26 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
         # 字节等价，只改失败路径的恢复速度。setdefault — 用户显式导出的
         # YIALPHA_LLM_TIMEOUT_S（含 0=显式关闭）优先。
         child_env.setdefault("YIALPHA_LLM_TIMEOUT_S", "120")
+        # Binance 行情走的是另一条传输层，同样的道理（2026-12-13）：经代理新建
+        # 一次 TLS 连接通常 0.45 秒，坏的时候 4–6 秒；包内默认不重试、不复用
+        # 连接，一次分析要握手十几次，核心腿撞上一次就整单 DEGRADED（11-29 晚
+        # 实测 9 次尝试 7 次）。子进程默认开两次重试 + 连接复用；显式导出的值
+        # 优先，包内默认值不变（不重试 = 原样抛，与其余入口字节等价）。
+        child_env.setdefault("YIALPHA_BINANCE_HTTP_RETRIES", "2")
+        child_env.setdefault("YIALPHA_BINANCE_HTTP_KEEPALIVE", "true")
         # --allow-degraded opts the child's data-vacuum gate down to warn as
         # well: without this the child would still raise DataVacuumError at the
         # trader node and never produce the degraded report the operator asked
         # to keep. setdefault — an explicit env var wins over the flag.
         if opts.allow_degraded:
+            if attempt == 1 and os.environ.get("YIALPHA_DATA_VACUUM_POLICY"):
+                # 导出的值优先（setdefault）；静默失效会让人以为闸门已降。
+                print(
+                    f"[{ticker}] ⚠ --allow-degraded：环境里已有 "
+                    f"YIALPHA_DATA_VACUUM_POLICY={os.environ['YIALPHA_DATA_VACUUM_POLICY']!r}，"
+                    "环境变量优先，子进程的数据真空闸门不会降为 warn",
+                    file=sys.stderr, flush=True,
+                )
             child_env.setdefault("YIALPHA_DATA_VACUUM_POLICY", "warn")
         # 让 run_batch 子进程 stdout/stderr 实时 flush：崩溃 traceback 不会闷在块缓冲里
         # 丢失（AAPL#1 偶发崩溃时 a1 日志只剩 7 行就是这个盲区）。字节等价——只改
@@ -721,7 +955,7 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
             # while the decisive failure was the timeout/stall kill.
             result["reason"] = f"killed: {kill_reason} (wall {wall:.0f}s)"
         elif rc == 0:
-            new_report = _find_new_report(reports_root, ticker, pre_mtime)
+            new_report = _find_new_report(reports_root, lookup, pre_mtime)
             if new_report:
                 # A new report exists — but did the run actually HAVE data?
                 # core_sentinel_count > 0 means core categories degraded to
@@ -735,16 +969,25 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
                 # data_quality field) — unknown, not zero. Strict mode cannot
                 # verify quality then, so it retries; default mode stays ok
                 # but says "unknown" instead of silently looking verified.
-                sentinels = _core_sentinel_count(
-                    _states_root(), ticker, opts.date
+                # 报告落盘了，状态日志却没更新：磁盘上是更早那次运行的证据
+                # （这次尝试的日志写入失败，或被别的 venue 的运行抢了最新）。
+                # 拿它定级会把降级的尝试判成干净、或反过来——按「证据不可用」走。
+                log_predates_attempt = bool(pre_log_mtime) and (
+                    _newest_log_mtime(states_root, lookup, date) <= pre_log_mtime
+                )
+                sentinels = (
+                    None if log_predates_attempt
+                    else _core_sentinel_count(states_root, lookup, opts.date)
                 )
                 if sentinels is None:
                     if opts.require_data_quality:
                         result["degraded"] = True
                         result["reason"] = (
-                            "DEGRADED: data-quality evidence unavailable (no "
-                            "readable data_quality block in full_states_log) "
-                            f"(wall {wall:.0f}s) → retry (--require-data-quality)"
+                            "DEGRADED: data-quality evidence unavailable ("
+                            + ("the state log on disk predates this attempt"
+                               if log_predates_attempt else
+                               "no readable data_quality block in full_states_log")
+                            + f") (wall {wall:.0f}s) → retry (--require-data-quality)"
                         )
                         print(
                             f"[{ticker}] ⚠️ attempt {attempt}: {result['reason']}",
@@ -768,6 +1011,20 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
                         f"DEGRADED: {sentinels} core data sentinel(s) "
                         f"(wall {wall:.0f}s)"
                     )
+                    # 说清楚是哪一类没数据、按什么资产类别跑的；认出「永续按
+                    # 旧赛道 crypto 跑」这个确定性失败就不再重试。
+                    hint, deterministic = _degraded_hint(
+                        _read_run_profile(states_root, lookup, opts.date), lookup,
+                    )
+                    if hint:
+                        result["reason"] += f" — {hint}"
+                    if opts.require_data_quality and deterministic:
+                        result["reason"] += " → 不重试（确定性失败）"
+                        print(
+                            f"[{ticker}] ⚠️ attempt {attempt}: {result['reason']}",
+                            flush=True,
+                        )
+                        break
                     if opts.require_data_quality:
                         result["reason"] += " → retry (--require-data-quality)"
                         print(
@@ -818,7 +1075,16 @@ def _run_one_ticker(ticker: str, date: str, opts: argparse.Namespace) -> dict:
             print(f"[{ticker}] ❌ attempt {attempt} {result['reason']}", flush=True)
             break
         else:
-            result["reason"] = f"exit {rc}"
+            # Round-18: on the FINAL attempt the reason carries the child's last
+            # log line (the traceback's last line, usually the error). A bare
+            # "exit 1" is all the summary row, the web task page and the JSON
+            # consumers used to get -- the reason sat in a log nobody opened.
+            # Earlier attempts keep the bare code: they still print "→ retry".
+            result["reason"] = (
+                f"exit {rc}: {_last_log_line(log_path) or 'see log'}"
+                if attempt == opts.max_attempts
+                else f"exit {rc}"
+            )
             print(
                 f"[{ticker}] ⚠️ attempt {attempt} failed (exit {rc}, wall {wall:.0f}s) → retry",
                 flush=True,
@@ -915,9 +1181,22 @@ def main() -> int:
         )
     print(f"\n=== 健壮编排完成：{ok}/{len(opts.tickers)} 成功 ===")
     print(f"{'ticker':<10} {'状态':<6} {'尝试':>4}  {'报告/原因'}")
+    # 报告路径和 ``log=`` 路径按本次运行的结果根印相对路径（之前是开发机上的
+    # 绝对路径，而这张表会原样显示在网页上）；不在该根下的照旧印绝对路径。
+    results_root = _run_results_root(opts.reports_root)
     for r in results:
         status = "✅" if r["ok"] else "❌"
-        detail = str(r["report_path"]) if r["ok"] else f"{r['reason']} (log={r['log_path']})"
+        if r["ok"]:
+            detail = _display_path(r["report_path"], results_root)
+            # --allow-degraded 放行的降级运行、以及证据不可用的运行：状态列是
+            # ✅，原因写在报告路径后面——之前只印路径，看上去和干净的运行一样。
+            reason = str(r.get("reason") or "")
+            if r.get("degraded") or "quality unknown" in reason:
+                detail += f"  ⚠️ {reason}"
+        else:
+            detail = (
+                f"{r['reason']} (log={_display_path(r['log_path'], results_root)})"
+            )
         print(f"{r['ticker']:<10} {status:<6} {r['attempts']:>4}  {detail}")
 
     return 0 if ok == len(opts.tickers) else 1

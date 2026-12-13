@@ -852,3 +852,17 @@ def test_summary_explicit_false_restores_raw_csv(archive):
     df = pd.read_csv(io.StringIO(out.split("\n\n", 1)[1]))
     assert list(df["time"]) == ["2024-05-01", "2024-05-02"]
     assert "Distribution over the full window" not in out
+
+
+@pytest.mark.unit
+def test_connect_budget_covers_the_proxy_handshake_tail():
+    """The archive host gets the same 10 s connect budget as the fapi client.
+
+    It was 5 s until 2026-12-13: behind a proxy whose handshake usually takes
+    0.45 s but sometimes 3.4–4.6 s or longer, the legs of a real perp run
+    that had to download their archives (book depth, metrics) came back
+    unavailable with ``Read timed out. (read timeout=5)``. The read phase
+    stays at 60 s — archives are multi-MB zips.
+    """
+    assert bnv._TIMEOUT[0] >= 10
+    assert bnv._TIMEOUT[1] == 60

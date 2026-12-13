@@ -43,7 +43,8 @@ def test_record_snapshot_reset_roundtrip():
     assert quality.summarize_quality(None) == {
         "sentinels": [], "core_sentinel_count": 0, "core_error_count": 0,
         "core_ok_count": 0, "optional_sentinel_count": 0,
-        "stale_cache_count": 0, "degraded_count": 0, "data_vacuum": False,
+        "stale_cache_count": 0, "source_limit_count": 0,
+        "degraded_count": 0, "data_vacuum": False,
     }
 
 
@@ -79,6 +80,29 @@ def test_degraded_count_folds_in_stale_cache():
     assert summary["core_sentinel_count"] == 0  # stale is NOT a vacuum signal
     assert summary["stale_cache_count"] == 1
     assert summary["degraded_count"] == 1
+
+
+@pytest.mark.unit
+def test_source_limit_is_listed_but_never_a_core_miss():
+    # A vendor that answered but cannot look back as far as the window (a
+    # latest-N news feed, a past analysis date): nothing is broken and a
+    # retry cannot help, so it must not count toward the DEGRADED verdict or
+    # the vacuum, and must not fold into degraded_count. It is still listed
+    # and counted on its own.
+    quality.record_sentinel("get_news", quality.KIND_SOURCE_LIMIT, "oldest story 2026-12-11")
+    events = quality.snapshot_quality()
+    summary = quality.summarize_quality(events)
+    assert summary["source_limit_count"] == 1
+    assert summary["core_sentinel_count"] == 0
+    assert summary["core_error_count"] == 0
+    assert summary["optional_sentinel_count"] == 0
+    assert summary["degraded_count"] == 0
+    assert summary["data_vacuum"] is False
+    assert quality.is_data_vacuum(events) is False
+    out = quality.classify_quality(events)
+    assert out["tier"] == quality.TIER_DEGRADED_AUXILIARY
+    assert out["auxiliary_degraded"] == ["get_news(source_limit)"]
+    assert out["critical_data_available"] is True
 
 
 @pytest.mark.unit

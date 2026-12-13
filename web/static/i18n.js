@@ -114,7 +114,7 @@
       new_sub: "后台跑一次完整多智能体决策（约 8–10 分钟）。同一时刻只允许一个任务。",
       new_ticker: "Ticker",
       new_ticker_ph: "如 AAPL、NVDA、BTC-USD",
-      new_ticker_hint: "支持的字符：字母/数字/._-^=（Yahoo 符号）。",
+      new_ticker_hint: "支持的字符：字母/数字/._-^=（Yahoo 符号）。以 USDT/USDC 结尾的币安合约符号（如 NVDAUSDT）不能用“自动识别”：auto 无法在 Binance 永续与 Binance 现货两条轨道之间替你选择，请明确选 Binance 永续（crypto_perp）或 Binance 现货（crypto_spot）。",
       new_date: "分析日期",
       new_asset: "资产类型",
       new_asset_auto: "自动识别（auto）",
@@ -164,6 +164,8 @@
       accuracy_col_dirn: "方向样本",
       accuracy_col_hitrate: "命中率",
       accuracy_generated: "报告生成时间",
+      accuracy_degraded: "另有 {n} 次降级运行（决策时缺核心数据）未计入任何汇总；重跑 yialpha verify-history --include-degraded 可给它们打分",
+      accuracy_degraded_scored: "本报告按 --include-degraded 计入了 {n} 次降级运行",
 
       // calibration (V2.1 prediction ledger scoreboard — same page, below accuracy)
       calibration_title: "盲预测校准",
@@ -298,7 +300,7 @@
       new_sub: "Runs a full multi-agent decision in the background (~8–10 min). One task at a time.",
       new_ticker: "Ticker",
       new_ticker_ph: "e.g. AAPL, NVDA, BTC-USD",
-      new_ticker_hint: "Allowed chars: letters/digits/._-^= (Yahoo symbols).",
+      new_ticker_hint: "Allowed chars: letters/digits/._-^= (Yahoo symbols). A Binance contract symbol ending in USDT/USDC (e.g. NVDAUSDT) cannot use auto: auto cannot choose between the Binance perpetual and the Binance spot track for it — pick crypto_perp (Binance perp) or crypto_spot (Binance spot).",
       new_date: "Analysis date",
       new_asset: "Asset type",
       new_asset_auto: "Auto-detect (auto)",
@@ -347,6 +349,8 @@
       accuracy_col_dirn: "directional n",
       accuracy_col_hitrate: "hit rate",
       accuracy_generated: "report generated",
+      accuracy_degraded: "{n} degraded run(s) (decided without core data) are left out of every aggregate; rerun yialpha verify-history --include-degraded to score them",
+      accuracy_degraded_scored: "this report scored {n} degraded run(s) (--include-degraded)",
 
       // calibration (V2.1 prediction ledger scoreboard — same page, below accuracy)
       calibration_title: "Blind-Prediction Calibration",

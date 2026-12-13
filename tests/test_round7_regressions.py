@@ -116,10 +116,20 @@ def test_regime_funding_window_is_seven_days_end_inclusive(monkeypatch):
 def test_futures_data_start_ms_clamps_into_retained_tail(monkeypatch):
     frozen = int(datetime(2026, 9, 23, 12, 0, tzinfo=UTC).timestamp() * 1000)
     monkeypatch.setattr(bz, "_now_ms", lambda: frozen)
-    retention = frozen - bz._FUTURES_DATA_RETENTION_DAYS * _DAY_MS
+    retention = (
+        frozen
+        - bz._FUTURES_DATA_RETENTION_DAYS * _DAY_MS
+        + bz._FUTURES_DATA_RETENTION_SAFETY_MS
+    )
     # A 40-day-back start (the old OI window on a 10-day-back replay) clamps
-    # up to the retention boundary instead of leaving the 400 -1130 request.
+    # up to the retention boundary instead of leaving the 400 -1130 request —
+    # one minute INSIDE it: at the horizon itself the server says -1130
+    # (six of six live probes on 2026-12-13; one second inside was accepted).
     assert pb._futures_data_start_ms(frozen - 40 * _DAY_MS) == retention
+    horizon = frozen - bz._FUTURES_DATA_RETENTION_DAYS * _DAY_MS
+    assert horizon < retention <= horizon + 3_600_000
+    # The bundle's 30-day window on a live run lands exactly on the clamp.
+    assert pb._futures_data_start_ms(horizon + 500) == retention
     # An in-retention start passes through untouched.
     assert pb._futures_data_start_ms(frozen - 5 * _DAY_MS) == frozen - 5 * _DAY_MS
 

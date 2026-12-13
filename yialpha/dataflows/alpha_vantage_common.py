@@ -70,12 +70,37 @@ class AlphaVantageRateLimitError(VendorRateLimitError):
     """Raised when the Alpha Vantage API rate limit is exceeded."""
     pass
 
+
+class AlphaVantageNotEntitledError(VendorNotConfiguredError):
+    """Raised when the API key's plan does not include the endpoint.
+
+    Alpha Vantage answers a free-tier request to a paid endpoint with a
+    ``Thank you for using Alpha Vantage! This is a premium endpoint.`` notice
+    (seen 2026-12-13 for ``TIME_SERIES_DAILY_ADJUSTED``, ``NEWS_SENTIMENT``,
+    ``OVERVIEW`` on a free key, while the indicator endpoints answer). That is
+    deterministic for the key: waiting does not help, so it is not a rate
+    limit, and a run that labels it "rate limit exceeded" sends the operator
+    to wait for a reset that never comes. It used to be classified as one,
+    which also hid that the vendor chain's Alpha Vantage tail cannot catch a
+    yfinance outage for prices, news or fundamentals on a free key.
+
+    A :class:`VendorNotConfiguredError` on purpose: the router's reaction is
+    the same as for a missing key — the vendor is unavailable for this call,
+    try the next one — and the error taxonomy adds a type only for a new
+    router reaction.
+    """
+    pass
+
+
 def _raw_api_request(function_name: str, params: dict) -> dict | str:
     """Raw (uncached) API call + response classification. Internal: use
     :func:`_make_api_request`, which caches around this.
 
     Raises:
-        AlphaVantageRateLimitError: When API rate limit is exceeded
+        AlphaVantageRateLimitError: When the API rate limit is exceeded.
+        AlphaVantageNotEntitledError: When the key's plan does not include
+            the endpoint ("premium endpoint").
+        AlphaVantageNotConfiguredError: When the API key is invalid.
     """
     # Create a copy of params to avoid modifying the original
     api_params = params.copy()
@@ -123,8 +148,17 @@ def _raw_api_request(function_name: str, params: dict) -> dict | str:
     if notice:
         notice = redact_secrets(notice, extra_secrets=(api_key,))
         low = notice.lower()
-        if any(m in low for m in ("rate limit", "requests per day", "call frequency", "premium")):
+        # Rate-limit phrasing still comes first (it also mentions "API key").
+        # A plan notice comes next and is NOT a throttle: "premium endpoint"
+        # on its own used to match the tuple below and be reported as a rate
+        # limit (see AlphaVantageNotEntitledError).
+        if any(m in low for m in ("rate limit", "requests per day", "call frequency")):
             raise AlphaVantageRateLimitError(f"Alpha Vantage rate limit exceeded: {notice}")
+        if "premium endpoint" in low:
+            raise AlphaVantageNotEntitledError(
+                "Alpha Vantage endpoint not included in this API key's plan: "
+                f"{notice}"
+            )
         if "api key" in low or "apikey" in low:
             # Reuse the existing "not configured" error so a bad key surfaces as
             # a real, actionable failure rather than a mislabeled rate limit (#991).

@@ -186,6 +186,32 @@ def _latest_rating(ticker: str, latest_date: str) -> str | None:
     return parse_rating(_text(state.get("final_trade_decision")))
 
 
+def _newest_date(sdir: Path, dates: list[str]) -> str:
+    """The date key for ``latest_date``: the latest analysis DATE, and among
+    the venues of one date the run WRITTEN last.
+
+    ``_dates_for`` sorts by name, so same-day venues came out plain <
+    ``_perp`` < ``_spot`` and the spot run was "latest" whichever one ran
+    last (round-18). The write time decides that tie now; it costs one
+    ``stat`` per file on a listing that already opens and parses those
+    files. The date still comes first: re-running Friday on Monday must not
+    put Friday back on the home card ahead of a later date (review of the
+    same day — a pure write-time rule did that). A file that cannot be
+    stat'ed counts as oldest. Ties — unstatable files, or venues whose write
+    times are equal: three log files written back to back in one process land
+    in the same clock tick, and ``max`` alone would hand those to the FIRST
+    name — go to the last name, as ``dates[-1]`` did.
+    """
+    def sort_key(date: str) -> tuple[str, bool, float, str]:
+        try:
+            mtime = (sdir / f"full_states_log_{date}.json").stat().st_mtime
+        except OSError:
+            return date.split("_", 1)[0], False, 0.0, date
+        return date.split("_", 1)[0], True, mtime, date
+
+    return max(dates, key=sort_key)
+
+
 def list_tickers() -> list[dict]:
     """One entry per ticker that has at least one completed run."""
     out: list[dict] = []
@@ -197,11 +223,12 @@ def list_tickers() -> list[dict]:
         dates = _dates_for(d.name)
         if not dates:
             continue
+        latest = _newest_date(_strategy_dir(d.name), dates)
         out.append(
             {
                 "ticker": d.name,
-                "latest_date": dates[-1],  # _dates_for is ascending
-                "latest_rating": _latest_rating(d.name, dates[-1]),
+                "latest_date": latest,
+                "latest_rating": _latest_rating(d.name, latest),
                 "run_count": len(dates),
                 # Most recent ratings for the home card's timeline dots — same
                 # light per-date parse as ``list_runs``' date_ratings, capped

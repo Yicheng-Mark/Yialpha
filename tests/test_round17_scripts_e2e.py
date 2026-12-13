@@ -2824,7 +2824,7 @@ class TestRobustParseArgs:
             "--tickers", "SNDK", "INTC", "--asset-type", "crypto_perp", "--workers", "3",
             "--per-ticker-timeout", "900", "--max-attempts", "5", "--stall-timeout", "120",
             "--stall-cpu", "1.5", "--backoff", "0", "--no-llm-cache", "--allow-degraded",
-            "--reports-root", str(tmp_path / "elsewhere"),
+            "--reports-root", str(tmp_path / "elsewhere" / "reports"),
         )
 
         assert {k: v for k, v in vars(opts).items() if k != "reports_root"} == {
@@ -2841,7 +2841,7 @@ class TestRobustParseArgs:
             "allow_degraded": True,
             "require_data_quality": False,
         }
-        assert opts.reports_root == str(tmp_path / "elsewhere")
+        assert opts.reports_root == str(tmp_path / "elsewhere" / "reports")
 
     @pytest.mark.parametrize("asset_type", ["stock", "crypto", "crypto_spot", "crypto_perp"])
     def test_r17_robust_parse_asset_type_choices(self, rr, monkeypatch, asset_type):
@@ -3274,8 +3274,10 @@ class TestRobustKillAllActive:
         assert rr._active_procs == []
 
 
-def test_r17_robust_module_reconfigures_console_without_the_shared_bootstrap(rr, monkeypatch):
-    """``run_robust.py`` keeps its own inline copy of the UTF-8 console fix."""
+def test_r17_robust_module_reconfigures_console_before_the_shared_bootstrap(rr, monkeypatch):
+    """``run_robust.py`` fixes the console itself first (before it imports
+    anything), then the shared bootstrap repeats the same reconfiguration
+    (round-18: the script anchors to its own tree through ``_bootstrap``)."""
     calls = []
 
     class _Stream:
@@ -3290,9 +3292,12 @@ def test_r17_robust_module_reconfigures_console_without_the_shared_bootstrap(rr,
 
     rr_rel = _load("r17_run_robust_console", "run_robust.py")
 
+    utf8 = {"encoding": "utf-8", "errors": "replace"}
+    # The inline guard runs before the script imports anything; the bootstrap's
+    # pass comes after it and is idempotent.
     assert calls == [
-        ("stdout", {"encoding": "utf-8", "errors": "replace"}),
-        ("stderr", {"encoding": "utf-8", "errors": "replace"}),
+        ("stdout", utf8), ("stderr", utf8),
+        ("stdout", utf8), ("stderr", utf8),
     ]
     assert (os.name == "nt") == rr_rel.IS_WINDOWS
 
@@ -3467,6 +3472,7 @@ class TestRobustOneChildEnv:
     _KEYS = (
         "YIALPHA_URLOPEN_HARD_TIMEOUT_S", "YIALPHA_FAULT_DUMP_S", "YIALPHA_LLM_TIMEOUT_S",
         "YIALPHA_RESULTS_DIR", "YIALPHA_LLM_CACHE", "YIALPHA_DATA_VACUUM_POLICY", "PYTHONUNBUFFERED",
+        "YIALPHA_BINANCE_HTTP_RETRIES", "YIALPHA_BINANCE_HTTP_KEEPALIVE",
     )
 
     def _child_env(self, run, rr, monkeypatch, **opts):
@@ -3498,6 +3504,10 @@ class TestRobustOneChildEnv:
             "YIALPHA_RESULTS_DIR": str(run.states_root),
             "YIALPHA_LLM_CACHE": "true",
             "PYTHONUNBUFFERED": "1",
+            # Round 18 (2026-12-13): the Binance transport gets two retries and
+            # connection reuse in the production path; the package defaults stay.
+            "YIALPHA_BINANCE_HTTP_RETRIES": "2",
+            "YIALPHA_BINANCE_HTTP_KEEPALIVE": "true",
         }
 
     def test_r17_robust_one_child_env_inherits_keys_and_proxy(self, run, rr, monkeypatch):
@@ -3525,6 +3535,8 @@ class TestRobustOneChildEnv:
             pytest.param("YIALPHA_RESULTS_DIR", "C:/elsewhere"),
             pytest.param("YIALPHA_LLM_CACHE", "false"),
             pytest.param("PYTHONUNBUFFERED", "0"),
+            pytest.param("YIALPHA_BINANCE_HTTP_RETRIES", "0"),
+            pytest.param("YIALPHA_BINANCE_HTTP_KEEPALIVE", "false"),
         ],
     )
     def test_r17_robust_one_child_env_exported_value_wins_over_the_default(
@@ -3741,7 +3753,10 @@ class TestRobustOneVerdict:
 
         result = _one(run, rr)
 
-        assert result["ok"] is False and result["reason"] == f"exit {code}"
+        # Round-18: the final attempt's reason carries the child's last log
+        # line; a child that printed nothing (only the orchestrator's own two
+        # header lines) leaves "see log".
+        assert result["ok"] is False and result["reason"] == f"exit {code}: see log"
         assert result["report_path"] is None
         assert run.reports.calls == 0 and run.sentinels.calls == 0  # no report lookup on a crash
         out = capsys.readouterr().out.splitlines()
@@ -4169,6 +4184,10 @@ class TestRobustMain:
         assert [s["cmd"][3] for s in run.spawns] == ["AAPL", "NVDA", "NVDA"]
         assert not rr._abort.is_set() and rr._active_procs == []
         nvda_log = run.spawns[2]["stdout"].name
+        # Round-18: the summary prints paths relative to the run's results
+        # root, and the final attempt's reason carries the child's last log
+        # line (here: nothing but the orchestrator's header → "see log").
+        nvda_log_shown = Path(nvda_log).relative_to(run.states_root).as_posix()
         lines = out.splitlines()
         assert lines[0].startswith(_SHIELD)
         assert lines[8:] == [
@@ -4176,7 +4195,7 @@ class TestRobustMain:
             _SUMMARY_TITLE.format(ok=1, total=2),
             _SUMMARY_HEADER,
             _robust_row("AAPL", _OK, 1, run.reports.values[0]),
-            _robust_row("NVDA", _FAIL, 2, f"exit 1 (log={nvda_log})"),
+            _robust_row("NVDA", _FAIL, 2, f"exit 1: see log (log={nvda_log_shown})"),
         ]
         assert "log=" not in lines[11] and nvda_log.endswith("_a2.log")
 
@@ -4392,14 +4411,16 @@ def sso():
 
 
 def test_r17_sso_shim_puts_the_project_root_on_sys_path(monkeypatch):
-    root = str(PROJECT_ROOT)
-    without = [p for p in sys.path if p != root]
+    """Round-18: the script goes through the shared bootstrap like every other
+    entry script — its own directory (for ``_bootstrap``) behind the project root."""
+    scripts_dir, root = str(SCRIPTS_DIR), str(PROJECT_ROOT)
+    without = [p for p in sys.path if p not in (scripts_dir, root)]
     monkeypatch.setattr(sys, "path", without)
     seen = {}
 
     _load("r17_sso_shim", "smoke_structured_output.py", on_executed=lambda path: seen.update(path=list(path)))
 
-    assert seen["path"] == [root, *without]
+    assert seen["path"] == [root, scripts_dir, *without]
     assert sys.path == without
 
 
@@ -5487,7 +5508,8 @@ _RANK_NOTE = (
 _RANK_PREAMBLE = [
     "# 多标的信心排名 · {ok} 个 ticker（展示每类前 {top}）",
     "> 综合信心分 = 评级 55% + 情绪 25% + 盈亏比 20%（缺失分量重归一化）。信心分是**代理分，非校准概率**。"
-    f"评级中/英文均识别。{_WARN} = 回撤熔断（框架已拒部署，不进 #1 推荐）。",
+    f"评级中/英文均识别。{_WARN}熔断 / ⛔NO_TRADE / {_WARN}降级 = 框架已拒绝、或报告缺核心数据"
+    "（降级可用 --allow-degraded 放行），都不进 #1 推荐。",
     "",
 ]
 _RANK_TABLE_HEAD = [
@@ -5551,7 +5573,7 @@ def _ranked_markdown(top=10, with_tickets=False):
 def ticket_stub(rs, monkeypatch):
     calls = []
 
-    def render(report_dir, capital):
+    def render(report_dir, capital, allow_degraded=False):
         calls.append((report_dir, capital))
         return f"TICKET({report_dir.name.split('_')[0]})"
 
@@ -5655,13 +5677,14 @@ class TestRankTicket:
     def test_r17_rank_render_ticket_md_composes_build_then_render(self, rs, monkeypatch, tmp_path):
         calls = []
         fake = SimpleNamespace(
-            build_ticket=lambda report_dir, capital, profile: calls.append(("build", report_dir, capital, profile)) or {"t": 1},
+            build_ticket=lambda report_dir, capital, profile, allow_degraded=False: calls.append(
+                ("build", report_dir, capital, profile, allow_degraded)) or {"t": 1},
             render_ticket=lambda ticket: calls.append(("render", ticket)) or "# ticket",
         )
         monkeypatch.setitem(sys.modules, "trade_ticket", fake)
 
         assert rs._render_ticket_md(tmp_path / "R", 5000.0) == "# ticket"
-        assert calls == [("build", tmp_path / "R", 5000.0, "moderate"), ("render", {"t": 1})]
+        assert calls == [("build", tmp_path / "R", 5000.0, "moderate", False), ("render", {"t": 1})]
 
     def test_r17_rank_render_ticket_md_on_a_real_report_tree(self, rs, tmp_path):
         report_dir = _report(tmp_path / "reports", "AAA", rating="Buy", entry="100.00", stop="92.00")
@@ -5675,7 +5698,7 @@ class TestRankTicket:
         root = tmp_path / "reports"
         _classic_reports(root)
 
-        def boom(report_dir, capital):
+        def boom(report_dir, capital, allow_degraded=False):
             if report_dir.name.startswith("DWSH"):
                 raise RuntimeError("brackets endpoint down")
             return "TICKET(AAA)"
@@ -5696,7 +5719,7 @@ class TestRankTicket:
 
         assert err == "" and ticket_stub == []
         assert out.endswith("\n".join([*_RANK_DISCLAIMER]) + "\n")
-        assert "- 本组无可推荐标的（全为观望 / 熔断 / 无报告）。" in out.splitlines()
+        assert "- 本组无可推荐标的（全为观望 / 熔断 / NO_TRADE / 降级 / 无报告）。" in out.splitlines()
 
 
 def test_r17_rank_main_guard_runs_main(monkeypatch, capsys):

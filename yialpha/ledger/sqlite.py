@@ -498,6 +498,36 @@ def ledger_transaction(
         raise
 
 
+def backup_ledger(label: str = "backup") -> str:
+    """Copy the ledger to ``<ledger file>.<label>-<UTC stamp>.bak``; return its path.
+
+    SQLite's own backup API on a read-only connection, so the copy is a
+    consistent snapshot even while other processes write, and it includes
+    everything still sitting in the write-ahead log. Raises
+    ``FileNotFoundError`` when no ledger exists yet; a failed copy removes the
+    partial file and re-raises.
+    """
+    path = Path(ledger_db_path())
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    target = path.with_name(f"{path.name}.{label}-{stamp}.bak")
+    source = get_connection(readonly=True)
+    dest = _connect(str(target), readonly=False)
+    try:
+        source.backup(dest)
+        # The pages carry the source's WAL flag; a backup is more useful as
+        # one standalone file than as a database that wants a -wal beside it.
+        dest.execute("PRAGMA journal_mode = DELETE")
+    except BaseException:
+        with suppress(sqlite3.Error):
+            dest.close()
+        target.unlink(missing_ok=True)
+        raise
+    dest.close()
+    return str(target)
+
+
 def reset_ledger_state_for_test() -> None:
     """Close this thread's connections and forget migration state.
 

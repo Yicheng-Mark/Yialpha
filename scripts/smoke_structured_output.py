@@ -24,20 +24,21 @@ import argparse
 import sys
 from pathlib import Path
 
-# Windows GBK console guard (CLAUDE.md entry-script contract): LLM markdown
-# printed by _print_section can carry characters GBK cannot encode — without
-# this the script dies mid-report on UnicodeEncodeError.
-for _stream in (sys.stdout, sys.stderr):
-    _reconfigure = getattr(_stream, "reconfigure", None)
-    if callable(_reconfigure):
-        with __import__("contextlib").suppress(AttributeError, ValueError):
-            _reconfigure(encoding="utf-8", errors="replace")
+# This script's own directory goes on sys.path for ``import _bootstrap`` (a
+# direct run has it as sys.path[0]; spec_from_file_location does not). The
+# shared bootstrap then inserts THIS checkout's project root in front — the
+# script used to import whatever ``yialpha`` the interpreter had installed
+# when it was run from another checkout — and applies the Windows GBK console
+# guard (CLAUDE.md entry-script contract): LLM markdown printed by
+# _print_section can carry characters GBK cannot encode, and without the
+# reconfigure the script dies mid-report on UnicodeEncodeError.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
-# Allow running as `python scripts/smoke_structured_output.py` without an
-# editable install (sys.path[0] is scripts/, not the project root).
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
+import _bootstrap  # noqa: E402
+
+_bootstrap.bootstrap()  # project-root sys.path + UTF-8 console (Windows GBK)
 
 from yialpha.agents.managers.portfolio_manager import create_portfolio_manager  # noqa: E402
 from yialpha.agents.managers.research_manager import create_research_manager  # noqa: E402

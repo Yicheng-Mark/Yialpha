@@ -307,6 +307,18 @@ def safe_ticker_component(value: str, *, max_len: int = 32) -> str:
     # value that's only dots.
     if set(value) == {"."}:
         raise ValueError(f"ticker cannot consist solely of dots: {value!r}")
+    # A Windows device name is a legal string here and still cannot name a
+    # directory on Windows ("NUL", "COM1", "NUL.USDT"): the run is paid for
+    # and fails when its report / state-log directory is created. Refused on
+    # every platform, as the market gate refuses it (round-18). The import is
+    # function-local because symbol_utils is the heavier module.
+    from .symbol_utils import is_reserved_device_name
+
+    if is_reserved_device_name(value):
+        raise ValueError(
+            f"ticker is a reserved Windows device name: {value!r} (a report "
+            "directory of that name cannot be created)"
+        )
     return value
 
 
@@ -318,9 +330,14 @@ def proxy_map() -> dict[str, str]:
     only ``ALL_PROXY`` (a single config knob) must get proxied traffic on
     *every* US source, not just the ones that happened to read it -- otherwise
     one vendor hangs or leaks the real IP while another is proxied. Entries
-    whose resolved value is ``None`` (no relevant env var set) are omitted so
-    the dict matches ``requests``' ``proxies: Mapping[str, str]`` contract;
-    an empty dict means "no proxy", identical to requests' default behaviour.
+    whose resolved value is ``None`` (no relevant env var set) or an empty
+    string are omitted so the dict matches ``requests``' ``proxies:
+    Mapping[str, str]`` contract; an empty dict means "no proxy", identical
+    to requests' default behaviour. The empty value matters (round-18): a
+    variable exported as ``""`` is inherited by every child and ``.env``
+    cannot override it, and passing ``{"http": ""}`` explicitly pins a
+    DIRECT route on the call — worse than passing nothing, which lets
+    requests fall back to its own environment lookup.
 
     Sources that must bypass the proxy do NOT use
     this -- they disable env merging via ``Session(trust_env=False)`` instead.
@@ -329,7 +346,7 @@ def proxy_map() -> dict[str, str]:
         "http": os.environ.get("HTTP_PROXY") or os.environ.get("ALL_PROXY"),
         "https": os.environ.get("HTTPS_PROXY") or os.environ.get("ALL_PROXY"),
     }
-    return {k: v for k, v in raw.items() if v is not None}
+    return {k: v for k, v in raw.items() if v}
 
 
 def safe_xml_root(raw: bytes | str, *, source: str):

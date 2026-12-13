@@ -45,7 +45,7 @@ from yialpha.graph.analyst_execution import (  # noqa: E402
     sync_analyst_tracker_from_chunk,
 )
 from yialpha.graph.trading_graph import YiAlphaGraph  # noqa: E402
-from yialpha.reporting import write_report_tree  # noqa: E402
+from yialpha.reporting import _render_data_quality, write_report_tree  # noqa: E402
 
 from .models import AssetType  # noqa: E402
 from .stats_handler import StatsCallbackHandler  # noqa: E402
@@ -913,6 +913,46 @@ def save_report_to_disk(final_state, ticker: str, save_path: Path):
     return write_report_tree(final_state, ticker, save_path)
 
 
+def _default_report_dir(config: dict, ticker: str) -> Path:
+    """Where an interactive run offers to save its report.
+
+    ``<results_dir>/reports/<TICKER>_<YYYYmmdd>_<HHMMSS>`` — the tree
+    ``scripts/trade_ticket.py``, ``scripts/rank_signals.py`` and the web read
+    (``<results_dir>/reports``). It used to be ``<cwd>/reports``, where no
+    other tool looks: a report saved with the default answer was invisible to
+    the ticket and ranking tools.
+    """
+    results_dir = config.get("results_dir") or DEFAULT_CONFIG["results_dir"]
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Path(results_dir).expanduser() / "reports" / f"{ticker}_{timestamp}"
+
+
+def _prompt_save_report(final_state, ticker: str, config: dict) -> None:
+    """Ask whether to save the interactive run's report, and where.
+
+    The default is :func:`_default_report_dir` (the shared reports tree);
+    a typed path still overrides it.
+    """
+    save_choice = typer.prompt("Save report?", default="Y").strip().upper()
+    if save_choice not in ("Y", "YES", ""):
+        return
+    save_path_str = typer.prompt(
+        "Save path (press Enter for default)",
+        default=str(_default_report_dir(config, ticker)),
+    ).strip()
+    save_path = Path(save_path_str)
+    try:
+        report_file = save_report_to_disk(final_state, ticker, save_path)
+        # soft_wrap: a path is one token; folding it at the console width
+        # used to break the file name itself in a narrow terminal.
+        console.print(
+            f"\n[green]✓ Report saved to:[/green] {save_path.resolve()}", soft_wrap=True
+        )
+        console.print(f"  [dim]Complete report:[/dim] {report_file.name}")
+    except Exception as e:  # noqa: BLE001 -- a failed save must not end the session
+        console.print(f"[red]Error saving report: {e}[/red]")
+
+
 def display_complete_report(final_state):
     """Display the complete analysis report sequentially (avoids truncation)."""
     console.print()
@@ -972,6 +1012,21 @@ def display_complete_report(final_state):
             console.print(Panel("[bold]IV. Risk Management Team Decision[/bold]", border_style="red"))
             for title, content in risk_reports:
                 console.print(Panel(Markdown(content), title=title, border_style="blue", padding=(1, 2)))
+
+    # IVb. Data quality — the section ``complete_report.md`` carries. The docs
+    # tell the reader to judge a run by its DEGRADED banner; the screen showed
+    # the decision with no trace of it. The renderer returns "" for a clean
+    # run (and for a state without the block), so a clean screen is unchanged.
+    data_quality = _render_data_quality(final_state.get("data_quality") or {})
+    if data_quality:
+        console.print(
+            Panel(
+                Markdown(data_quality),
+                title="Data quality",
+                border_style="red",
+                padding=(1, 2),
+            )
+        )
 
     # V. Portfolio Manager Decision. Prefer the post-processed decision because
     # it includes the deterministic risk overlay; the risk judge text is only
@@ -1630,26 +1685,9 @@ def run_analysis(checkpoint: bool | None = None, asset_type: str = "auto"):
     console.print("\n[bold cyan]Analysis Complete![/bold cyan]\n")
     console.print(f"[dim]{analyst_wall_time_tracker.format_summary()}[/dim]")
 
-    # Prompt to save report
-    save_choice = typer.prompt("Save report?", default="Y").strip().upper()
-    if save_choice in ("Y", "YES", ""):
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_path = Path.cwd() / "reports" / f"{selections['ticker']}_{timestamp}"
-        save_path_str = typer.prompt(
-            "Save path (press Enter for default)",
-            default=str(default_path)
-        ).strip()
-        save_path = Path(save_path_str)
-        try:
-            report_file = save_report_to_disk(final_state, selections["ticker"], save_path)
-            # soft_wrap: a path is one token; folding it at the console width
-            # used to break the file name itself in a narrow terminal.
-            console.print(
-                f"\n[green]✓ Report saved to:[/green] {save_path.resolve()}", soft_wrap=True
-            )
-            console.print(f"  [dim]Complete report:[/dim] {report_file.name}")
-        except Exception as e:
-            console.print(f"[red]Error saving report: {e}[/red]")
+    # Prompt to save report. Round-18: the default is the shared reports tree
+    # under the run's results_dir (was the current directory).
+    _prompt_save_report(final_state, selections["ticker"], config)
 
     # Prompt to display full report
     display_choice = typer.prompt("\nDisplay full report on screen?", default="Y").strip().upper()
@@ -1812,6 +1850,11 @@ def verify_history_cmd(
         "", "--results-dir",
         help="Results dir to scan (default: results_dir from config).",
     ),
+    include_degraded: bool = typer.Option(
+        False, "--include-degraded",
+        help="Also score DEGRADED runs (decided without core data); by default "
+        "they are counted separately and left out of every aggregate.",
+    ),
 ):
     """Score archived ratings against realized forward returns.
 
@@ -1819,12 +1862,15 @@ def verify_history_cmd(
     the PIT forward return per (ticker, date, rating), and writes
     ``accuracy/accuracy_report.{json,md}`` — directional hit rate, per-rating
     and per-ticker tables (all with sample sizes). Decisions whose horizon
-    has not fully elapsed are counted as pending, never scored.
+    has not fully elapsed are counted as pending, never scored. A DEGRADED
+    run (its state log carries ``core_sentinel_count`` > 0) is counted
+    separately and excluded from the aggregates unless --include-degraded.
     """
     from yialpha.accuracy import verify_history as run_verify
 
     report, json_path, md_path = run_verify(
-        results_dir or None, holding_days=holding_days
+        results_dir or None, holding_days=holding_days,
+        include_degraded=include_degraded,
     )
     d = report["direction"]
     if d["hit_rate"] is not None:
@@ -1837,10 +1883,71 @@ def verify_history_cmd(
     console.print(
         f"Runs: {report['total_runs']} scanned | {report['scored']} scored | "
         f"{report['pending']} pending"
+        + (
+            f" | {report['excluded_degraded']} degraded (excluded; "
+            "--include-degraded scores them)"
+            if report.get("excluded_degraded") else ""
+        )
     )
     # soft_wrap: paths stay on one line whatever the console width.
     console.print(f"[dim]JSON: {json_path}[/dim]", soft_wrap=True)
     console.print(f"[dim]Markdown: {md_path}[/dim]", soft_wrap=True)
+
+
+@app.command("ledger-compact")
+def ledger_compact_cmd(
+    apply: bool = typer.Option(
+        False, "--apply",
+        help="Delete the repeating rows. A copy of the ledger is written next "
+        "to it first; without this flag nothing is deleted.",
+    ),
+):
+    """Report instrument registry rows that repeat the row before them.
+
+    Until 2026-12-13 every analysis appended its whole Binance exchangeInfo
+    payload to the ledger's instrument registry, so about three rows in four
+    repeat the row before them. Snapshots are now written only when a symbol's
+    row changes; ``--apply`` clears what ledgers collected before that. No
+    point-in-time answer changes its content (a removed row's predecessor
+    carries the same content) — only the time at which that content was first
+    seen.
+    """
+    import sqlite3
+
+    from yialpha.instruments.registry import compact_instrument_snapshots
+    from yialpha.ledger.sqlite import backup_ledger
+
+    report = compact_instrument_snapshots()
+    if report.get("error"):
+        console.print(f"[red]Ledger compaction failed: {report['error']}[/red]")
+        raise typer.Exit(code=1)
+    if not report["rows"]:
+        console.print("The instrument registry holds no rows yet.")
+        return
+    console.print(
+        f"Instrument registry: {report['rows']:,} rows, "
+        f"{report['redundant']:,} of them repeat the row before them | "
+        f"ledger {report['bytes'] / 1e6:.1f} MB"
+    )
+    if not report["redundant"]:
+        return
+    if not apply:
+        console.print("Dry run: nothing was deleted. Re-run with --apply to remove them.")
+        return
+    try:
+        backup = backup_ledger("pre-compact")
+    except (OSError, sqlite3.Error) as exc:
+        console.print(f"[red]No ledger backup, nothing deleted: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[dim]Ledger backup: {backup}[/dim]", soft_wrap=True)
+    applied = compact_instrument_snapshots(apply=True)
+    if applied.get("error") or not applied["applied"]:
+        console.print(f"[red]Ledger compaction failed: {applied.get('error')}[/red]")
+        raise typer.Exit(code=1)
+    console.print(
+        f"Deleted {applied['deleted']:,} rows | ledger "
+        f"{applied['bytes_after'] / 1e6:.1f} MB (was {applied['bytes'] / 1e6:.1f} MB)"
+    )
 
 
 @app.command("scoreboard")

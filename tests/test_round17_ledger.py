@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Mapping
+from contextvars import copy_context
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1959,7 +1960,10 @@ def test_r17_a_thread_closes_its_ledger_connections_when_it_exits(monkeypatch):
         conn.execute("SELECT 1")
         seen.append(id(conn))
 
-    worker = threading.Thread(target=work)
+    # copy_context(): a bare Thread starts with an EMPTY ContextVar context, so
+    # get_connection() inside it resolved DEFAULT_CONFIG's ledger path (the
+    # developer's real DB on a dev box) instead of the per-test file above.
+    worker = threading.Thread(target=copy_context().run, args=(work,))
     worker.start()
     worker.join(timeout=30)
     gc.collect()

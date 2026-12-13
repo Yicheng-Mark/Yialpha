@@ -15,9 +15,19 @@ import pytest
 from yialpha.agents.utils.memory import TradingMemoryLog
 from yialpha.batch.locks import FileLock
 from yialpha.batch.runner import BatchRunner, serialized_run
-from yialpha.dataflows.config import get_config
+from yialpha.dataflows.config import get_config, set_config
 
 DECISION = "Rating: Buy\nEnter at $190, 6% portfolio cap."
+
+
+@pytest.fixture(autouse=True)
+def _results_dir_under_tmp(_isolate_config, tmp_path):
+    """``serialized_run`` takes a run lock under ``<results_dir>/.run_locks``, and
+    the ``BatchRunner`` tests below hand it a config without ``results_dir``:
+    without this the locks would be taken in the developer's real
+    ``~/.yialpha/logs`` (conftest already isolates the cache root, the other
+    lock root)."""
+    set_config({"results_dir": str(tmp_path / "results")})
 
 
 # ---------------------------------------------------------------------------

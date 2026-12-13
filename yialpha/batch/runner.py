@@ -36,7 +36,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from yialpha.batch.locks import FileLock
+from yialpha.batch.locks import FileLock, RunLockTimeoutError, run_lock_timeout_s
 from yialpha.dataflows.config import get_config, set_config, submit_with_context
 from yialpha.dataflows.utils import safe_ticker_component
 from yialpha.graph.trading_graph import YiAlphaGraph
@@ -73,8 +73,10 @@ def prepare_batch_run(
     Raises :class:`BatchInputError` with a user-facing message.
     """
     from yialpha.cli.utils import (
+        FUTURE_DATE_POLICY,
         detect_asset_type,
         is_canonical_ymd,
+        is_future_analysis_date,
         is_valid_ticker_input,
     )
     from yialpha.dataflows.errors import UnsupportedMarketError
@@ -108,6 +110,12 @@ def prepare_batch_run(
     # BatchInputError -> exit-2 contract as every other input check here).
     if not is_canonical_ymd(date):
         raise BatchInputError(f"Bad date (need YYYY-MM-DD): {date}")
+    # Round-18: a date after today is refused before any graph is built. The
+    # web endpoint answers "analysis date cannot be in the future" on the same
+    # local-calendar clock (web/app.py, ``api_analyze``); a batch used to pay
+    # for the analysts first and lose every price call to the staleness guard.
+    if is_future_analysis_date(date):
+        raise BatchInputError(f"{date}: {FUTURE_DATE_POLICY}")
 
     resolved = asset_type
     if resolved == "auto":
@@ -220,8 +228,15 @@ def serialized_run(
     with ExitStack() as stack:
         # Stable acquisition order prevents deadlock when the two configured
         # roots differ between otherwise overlapping callers.
+        # Round-18: the wait is no longer silent — the lock is labelled with
+        # what it guards, so a long wait is reported with the ticker/date and
+        # the holder — and can be bounded by YIALPHA_RUN_LOCK_TIMEOUT_S (per
+        # lock; default 0 = wait as long as before).
+        timeout_s = run_lock_timeout_s()
         for path in sorted(lock_paths, key=str):
-            stack.enter_context(FileLock(path))
+            stack.enter_context(
+                FileLock(path, label=f"{safe_ticker} {trade_date}", timeout_s=timeout_s)
+            )
         yield
 
 
@@ -266,6 +281,27 @@ class _TickerLogFilter(logging.Filter):
             record.msg = f"[{ticker}] {record.getMessage()}"
             record.args = ()  # msg already formatted; don't re-interpolate
         return True
+
+
+def _clean_ticker(ticker: str) -> str:
+    """The spelling propagate() and the report / state-log directories use.
+
+    The market gate's cleaning — strip, upper-case, trailing ``+`` dropped.
+    The web API and the interactive prompt already hand BatchRunner this
+    spelling; run_batch.py and run_robust's child handed over the raw one,
+    so ``--tickers aapl`` and a web run of ``AAPL`` filed two identities
+    (separate directories on a case-sensitive filesystem, separate rows in
+    the accuracy report). A ticker the gate refuses comes back stripped only:
+    its failure stays where it was.
+    """
+    stripped = ticker.strip()
+    try:
+        from yialpha.dataflows.errors import UnsupportedMarketError
+        from yialpha.dataflows.symbol_utils import require_supported_market
+
+        return require_supported_market(stripped)
+    except UnsupportedMarketError:
+        return stripped
 
 
 class BatchRunner:
@@ -355,7 +391,7 @@ class BatchRunner:
         # reached propagate() with its spaces and only failed when a report
         # directory was named after it. Every entry point (the Typer command,
         # run_batch.py, run_robust's child) hands its tickers over here.
-        tickers = self._dedup([t.strip() for t in tickers])
+        tickers = self._dedup([_clean_ticker(t) for t in tickers])
 
         if self.workers == 1:
             return self._run_serial(tickers, trade_date, asset_type)
@@ -417,37 +453,53 @@ class BatchRunner:
         # but this also covers a runner constructed in one context and invoked
         # from another. Nested fan-out submissions then inherit the same config.
         set_config(self._runtime_config)
-        with serialized_run(self._runtime_config, ticker, trade_date, asset_type):
-            self._worker_ctx.ticker = ticker
-            graph = self._pool.get()
-            start = time.monotonic()
-            try:
-                final_state, signal = graph.propagate(
-                    ticker, trade_date, asset_type=asset_type
-                )
-                report_path = graph.save_reports(final_state, ticker)
-                return {
-                    "ticker": ticker,
-                    "state": final_state,
-                    "signal": signal,
-                    "report_path": report_path,
-                    "elapsed": time.monotonic() - start,
-                    "error": None,
-                }
-            except Exception as exc:
-                # One ticker failing must not abort the batch.
-                logger.exception("Ticker %s failed in batch", ticker)
-                return {
-                    "ticker": ticker,
-                    "state": None,
-                    "signal": None,
-                    "report_path": None,
-                    "elapsed": time.monotonic() - start,
-                    "error": exc,
-                }
-            finally:
-                self._pool.put(graph)
-                self._worker_ctx.ticker = None
+        queued = time.monotonic()
+        try:
+            with serialized_run(self._runtime_config, ticker, trade_date, asset_type):
+                self._worker_ctx.ticker = ticker
+                graph = self._pool.get()
+                start = time.monotonic()
+                try:
+                    final_state, signal = graph.propagate(
+                        ticker, trade_date, asset_type=asset_type
+                    )
+                    report_path = graph.save_reports(final_state, ticker)
+                    return {
+                        "ticker": ticker,
+                        "state": final_state,
+                        "signal": signal,
+                        "report_path": report_path,
+                        "elapsed": time.monotonic() - start,
+                        "error": None,
+                    }
+                except Exception as exc:
+                    # One ticker failing must not abort the batch.
+                    logger.exception("Ticker %s failed in batch", ticker)
+                    return {
+                        "ticker": ticker,
+                        "state": None,
+                        "signal": None,
+                        "report_path": None,
+                        "elapsed": time.monotonic() - start,
+                        "error": exc,
+                    }
+                finally:
+                    self._pool.put(graph)
+                    self._worker_ctx.ticker = None
+        except RunLockTimeoutError as exc:
+            # Round-18: the run lock was never obtained (YIALPHA_RUN_LOCK_TIMEOUT_S),
+            # so no graph was taken from the pool and nothing ran. Recorded like
+            # any other per-ticker failure — the batch goes on, and the serial
+            # path no longer crashes on it.
+            logger.error("Ticker %s: %s", ticker, exc)
+            return {
+                "ticker": ticker,
+                "state": None,
+                "signal": None,
+                "report_path": None,
+                "elapsed": time.monotonic() - queued,
+                "error": exc,
+            }
 
     def _run_serial(
         self, tickers: list[str], trade_date: str, asset_type: str

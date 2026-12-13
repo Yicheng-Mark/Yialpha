@@ -8,6 +8,10 @@
   python scripts/analyze_window.py --ticker NVDA \
       --dates 2026-05-14 2026-05-29 2026-06-10 2026-06-18 2026-06-26 \
       --equity 100000 --risk --out analysis_output
+
+  Binance USDT-M 永续合约（NVDAUSDT 一类）必须带 --asset-type crypto_perp：
+  python scripts/analyze_window.py --ticker NVDAUSDT --asset-type crypto_perp \
+      --dates 2026-05-14 2026-05-29 --out analysis_output
 """
 import argparse
 import json
@@ -35,13 +39,17 @@ from yialpha.graph.overlay_fields import parse_overlay  # noqa: E402
 from yialpha.graph.trading_graph import YiAlphaGraph  # noqa: E402
 
 
-def run_one(ticker: str, date: str, equity: float, risk: bool) -> dict:
+def run_one(
+    ticker: str, date: str, equity: float, risk: bool, asset_type: str = "stock",
+) -> dict:
     cfg = DEFAULT_CONFIG.copy()
     cfg["risk_enabled"] = risk
     ta = YiAlphaGraph(debug=False, config=cfg)
     portfolio_state = {"cash": equity, "equity": equity, "positions": {},
                        "sectors": {}, "returns_history": [], "trade_history": []}
-    final_state, rating = ta.propagate(ticker, date, portfolio_state=portfolio_state)
+    final_state, rating = ta.propagate(
+        ticker, date, asset_type=asset_type, portfolio_state=portfolio_state,
+    )
     decision = (final_state or {}).get("final_trade_decision", "")
     overlay = parse_overlay(decision) or {}
     return {
@@ -61,6 +69,14 @@ def main() -> int:
     p.add_argument("--equity", type=float, default=100000.0)
     p.add_argument("--risk", action="store_true", default=True)
     p.add_argument("--no-risk", dest="risk", action="store_false")
+    # 显式指定、不做 auto：auto 会把 NVDAUSDT 这类永续合约判成 Yahoo 现货去跑
+    # （同 run_robust 的资产类型陷阱），本脚本只跑一只票，要求写明轨道。
+    p.add_argument(
+        "--asset-type", choices=["stock", "crypto", "crypto_spot", "crypto_perp"],
+        default="stock",
+        help="分析轨道，默认 stock；Binance USDT-M 永续合约（NVDAUSDT 一类）给 crypto_perp，"
+             "Binance 现货给 crypto_spot",
+    )
     p.add_argument("--out", default="analysis_output")
     args = p.parse_args()
 
@@ -78,7 +94,8 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    print(f"\n=== 窗口序列：{args.ticker}  risk_enabled={args.risk}  equity=${args.equity:,.0f} ===",
+    print(f"\n=== 窗口序列：{args.ticker}  asset_type={args.asset_type}  "
+          f"risk_enabled={args.risk}  equity=${args.equity:,.0f} ===",
           flush=True)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -88,7 +105,9 @@ def main() -> int:
     for i, date in enumerate(args.dates, 1):
         print(f"\n--- [{i}/{len(args.dates)}] {args.ticker} @ {date} 开始 ---", flush=True)
         try:
-            rec = run_one(args.ticker, date, args.equity, args.risk)
+            rec = run_one(
+                args.ticker, date, args.equity, args.risk, asset_type=args.asset_type,
+            )
         except Exception as exc:  # noqa: BLE001
             print(f"❌ {date} 失败：{exc}", file=sys.stderr, flush=True)
             rec = {"date": date, "rating": "ERROR", "overlay": {}, "decision_excerpt": str(exc)}

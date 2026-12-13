@@ -1,7 +1,8 @@
 """Round-14 coverage: monitoring.preflight run_health, reporting sections, dashboard edges.
 
 Hermeticity: every network surface ``run_health`` touches (the TCP proxy probe,
-the yfinance pull, the httpx provider probe) is replaced with in-memory stubs,
+the yfinance price and news pulls, the httpx provider probe) is replaced with
+in-memory stubs,
 and an autouse fixture scrubs every env knob preflight reads — the developer's
 real ``.env`` is loaded at ``yialpha`` import time (``find_dotenv(usecwd=True)``)
 and the shared conftest injects placeholder API keys, so without the scrub a
@@ -44,6 +45,9 @@ _EXTRA_KEY_ENV_VARS = (
     "GROQ_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "NVIDIA_API_KEY",
     "OPENAI_COMPATIBLE_API_KEY",
 )
+# ``_stub_transport``'s "caller said nothing about news" marker; ``None`` is a
+# value a caller may well want the fake to return (a malformed reply).
+_NEWS_DEFAULT = object()
 
 
 @pytest.fixture(autouse=True)
@@ -71,13 +75,15 @@ def _stub_transport(
     *,
     proxy_ok: bool = True,
     yf_result=(1.0, 2.0),
+    yf_news=_NEWS_DEFAULT,
     http_status: int = 200,
     http_exc: Exception | None = None,
 ):
     """Replace every network surface of run_health; return the call recorder.
 
-    ``yf_result`` doubles as the raise-source: a BaseException instance makes
-    the fake Ticker raise it (the yfinance error path).
+    ``yf_result`` and ``yf_news`` double as the raise-source: a BaseException
+    instance makes the fake Ticker raise it (the yfinance error path). Left
+    alone, ``yf_news`` is one story — the news endpoint answered.
     """
     conns: list = []
     closed: list = []
@@ -103,6 +109,13 @@ def _stub_transport(
             if isinstance(yf_result, BaseException):
                 raise yf_result
             return yf_result
+
+        def get_news(self, count=0):  # noqa: ARG002
+            if yf_news is _NEWS_DEFAULT:
+                return [{"id": "story-1"}]
+            if isinstance(yf_news, BaseException):
+                raise yf_news
+            return yf_news
 
     fake_yf = types.ModuleType("yfinance")
     fake_yf.Ticker = _FakeTicker
@@ -218,6 +231,7 @@ class TestRunHealthDeps:
             "dep socks", "dep yfinance", "dep pandas", "dep httpx", "dep dotenv",
             "OPENAI_API_KEY set", "YIALPHA_LLM_PROVIDER set",
             "proxy proxy.test:1080 reachable", "yfinance pulled SPY",
+            "yfinance news for SPY",
             "openai API reachable",
         ]
         assert all(c["ok"] for c in result["checks"])
@@ -233,6 +247,30 @@ class TestRunHealthDeps:
         assert stub.conns == [(("proxy.test", 1080), 3)]
         assert stub.closed == [("proxy.test", 1080)]
         assert stub.tickers == ["SPY"]
+
+    def test_green_checks_carry_no_failure_advice(self, monkeypatch):
+        # The web UI prints a check's hint whatever its colour. The three
+        # operator hints are advice for the red branch only — a healthy
+        # install used to show ".env not loaded" beside a green key check.
+        monkeypatch.setenv("YIALPHA_LLM_PROVIDER", "openai")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("SOCKS5_PROXY", "socks5h://proxy.test:1080")
+        _stub_transport(monkeypatch)
+
+        checks = _by_name(run_health())
+
+        for name in ("OPENAI_API_KEY set", "YIALPHA_LLM_PROVIDER set",
+                     "yfinance pulled SPY"):
+            assert checks[name]["ok"] is True, checks[name]
+            assert checks[name]["hint"] == "", checks[name]
+        # Red, the same checks still say what to do about it.
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("YIALPHA_LLM_PROVIDER", raising=False)
+        red = _by_name(run_health())
+        assert red["OPENAI_API_KEY set"]["hint"] == (
+            ".env not loaded — start from the project root (dir with .env)"
+        )
+        assert red["YIALPHA_LLM_PROVIDER set"]["hint"] == ".env missing YIALPHA_LLM_PROVIDER"
 
     def test_missing_deps_report_pip_hints(self, monkeypatch):
         monkeypatch.setattr(preflight, "importlib",
@@ -366,7 +404,71 @@ class TestRunHealthProxyAndYfinance:
         result = run_health("QQQ")
 
         assert _by_name(result)["yfinance pulled QQQ"]["ok"] is True
-        assert stub.tickers == ["QQQ"]
+        assert _by_name(result)["yfinance news for QQQ"]["ok"] is True
+        assert stub.tickers == ["QQQ"]  # one Ticker serves both probes
+
+
+@pytest.mark.unit
+class TestRunHealthYfinanceNews:
+    """The news probe is its own check because it is its own Yahoo endpoint.
+
+    On 2026-11-29 prices answered while news returned HTTP 404 (a yfinance
+    release still posting to an endpoint Yahoo had retired). News is a core,
+    fail-closed category, so every analysis stopped at the news analyst while
+    this list — which pulled prices only — read 10/10.
+    """
+
+    @staticmethod
+    def _healthy(monkeypatch, **news):
+        monkeypatch.setenv("YIALPHA_LLM_PROVIDER", "openai")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        return _stub_transport(monkeypatch, **news)
+
+    def test_news_answered_is_green(self, monkeypatch):
+        self._healthy(monkeypatch)
+
+        result = run_health()
+
+        assert _by_name(result)["yfinance news for SPY"] == {
+            "name": "yfinance news for SPY", "ok": True, "hint": "",
+        }
+        assert result["ok"] is True
+
+    def test_no_stories_is_still_green(self, monkeypatch):
+        # An empty list means the endpoint answered; the ticker just has none.
+        self._healthy(monkeypatch, yf_news=[])
+
+        assert _by_name(run_health())["yfinance news for SPY"] == {
+            "name": "yfinance news for SPY", "ok": True, "hint": "",
+        }
+
+    def test_dead_news_endpoint_is_red_while_prices_stay_green(self, monkeypatch):
+        self._healthy(
+            monkeypatch, yf_news=RuntimeError("*** YAHOO! FINANCE IS CURRENTLY DOWN! ***")
+        )
+
+        result = run_health()
+        names = _by_name(result)
+
+        # The half that hid the failure for a day: prices are fine.
+        assert names["yfinance pulled SPY"]["ok"] is True
+        check = names["yfinance news for SPY"]
+        assert check["ok"] is False
+        assert check["hint"].startswith(
+            "RuntimeError('*** YAHOO! FINANCE IS CURRENTLY DOWN! ***')"
+        )
+        assert "would stop at the news analyst" in check["hint"]
+        assert result["ok"] is False
+
+    def test_malformed_reply_is_red_and_names_the_type(self, monkeypatch):
+        self._healthy(monkeypatch, yf_news={"stories": []})
+
+        check = _by_name(run_health())["yfinance news for SPY"]
+
+        assert check["ok"] is False
+        assert check["hint"].startswith(
+            "TypeError(\"unexpected reply from Yahoo's news endpoint: dict\")"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +523,8 @@ class TestRunHealthDeepSeek:
         result = run_health()
 
         assert "DeepSeek API reachable" not in _by_name(result)
-        assert len(result["checks"]) == 9  # 5 deps + 2 env + proxy + yfinance
+        # 5 deps + 2 env + proxy + yfinance price pull + yfinance news pull
+        assert len(result["checks"]) == 10
         assert stub.http_calls == []
 
 

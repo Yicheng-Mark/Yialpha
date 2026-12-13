@@ -293,6 +293,7 @@ def test_web_store_dates_yield_three_venue_keys(tmp_path, monkeypatch):
     from web import store
 
     monkeypatch.setattr(store, "LOGS_ROOT", tmp_path)
+    monkeypatch.setattr(store, "REPORTS_ROOT", tmp_path / "reports")  # list_tickers reads it
     _write_states_log(
         tmp_path, "2026-09-19",
         {"final_trade_decision": "**Rating**: Buy", "asset_type": "stock"},
@@ -308,7 +309,8 @@ def test_web_store_dates_yield_three_venue_keys(tmp_path, monkeypatch):
 
     runs = store.list_runs("BTCUSDT")
     assert runs["dates"] == ["2026-09-19", "2026-09-19_perp", "2026-09-19_spot"]
-    # list_tickers exposes three runs, latest by lexicographic stem order.
+    # list_tickers exposes three runs. The three files were written back to
+    # back, so their write times tie and the latest goes to the last name.
     (ticker_entry,) = [t for t in store.list_tickers() if t["ticker"] == "BTCUSDT"]
     assert ticker_entry["run_count"] == 3
     assert ticker_entry["latest_date"] == "2026-09-19_spot"

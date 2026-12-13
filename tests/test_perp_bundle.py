@@ -328,6 +328,39 @@ def test_adl_without_keys_degrades_without_request(monkeypatch):
 
 
 @pytest.mark.unit
+def test_keyless_live_bundle_records_no_adl_sentinel(monkeypatch):
+    monkeypatch.delenv("BINANCE_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_API_SECRET", raising=False)
+    monkeypatch.setattr(pb, "_fetch_prices", lambda s, d: {
+        "status": pb.STATUS_OK, "core_complete": True,
+    })
+    for name, stub in (
+        ("_fetch_open_interest", lambda s, d: {"status": pb.STATUS_OK}),
+        ("_fetch_lsr", lambda s, d: {"status": pb.STATUS_OK}),
+        ("_fetch_taker", lambda s, d: {"status": pb.STATUS_OK}),
+        ("_fetch_spot_basis", lambda s, d, c: {"status": pb.STATUS_OK}),
+        ("_fetch_funding", lambda s, d: {"status": pb.STATUS_OK}),
+        ("_fetch_premium_snapshot", lambda s: {"status": pb.STATUS_OK}),
+        ("_fetch_depth_bands", lambda s: {"status": pb.STATUS_OK}),
+        ("_last_close_hint", lambda s, d: 100.0),
+    ):
+        monkeypatch.setattr(pb, name, stub)
+
+    quality.ensure_run_context()
+    try:
+        bundle = pb.fetch_perp_market_bundle("BTCUSDT", _utc_today())
+        events = quality.snapshot_quality()
+    finally:
+        quality.reset_quality()
+
+    assert bundle["adl"]["status"] == pb.STATUS_CAPABILITY_ABSENT
+    assert events == []
+    assert quality.classify_quality([])["tier"] == quality.TIER_GOOD
+    footer = pb._component_footer(bundle, ("adl",))
+    assert len(footer) == 1 and footer[0].startswith("adl: capability_absent (a signed endpoint")
+
+
+@pytest.mark.unit
 def test_adl_transport_error_degrades(monkeypatch):
     import yialpha.dataflows.binance_brackets as bb
 
@@ -608,14 +641,36 @@ def test_leg_timeout_default_and_env_parsing(monkeypatch):
 @pytest.mark.unit
 def test_bundle_leg_timeout_reads_module_constant(monkeypatch):
     """The result-wait threshold must read ``LEG_TIMEOUT_S`` (not a
-    re-hardcoded 60): a leg over the threshold is labeled
-    TimeoutError-unavailable, a leg under it lands normally. Together with
-    the 300s default this pins the round-11 fix — a legal ~62s slow leg
-    lands in the bundle instead of escalating to a core sentinel."""
+    re-hardcoded 60). Since 2026-12-13 the label it prints never outlives
+    the pool join: a leg that crossed the threshold lands with its real
+    result (the label used to be final — a core price leg that answered at
+    333 s against the 300 s threshold was recorded "unavailable", and its
+    sentinel judged the run NO_TRADE). Together with the 300s default this
+    pins the round-11 fix — a legal slow leg lands in the bundle instead of
+    escalating to a core sentinel."""
     import time as time_mod
 
     monkeypatch.setattr(pb, "is_historical_date", lambda d: True)
     monkeypatch.setattr(pb, "LEG_TIMEOUT_S", 0.05)
+    real_submit = pb.submit_with_context
+    waits = []
+
+    class _Spy:
+        def __init__(self, future):
+            self._future = future
+
+        def result(self, timeout=None):
+            waits.append(timeout)
+            return self._future.result(timeout=timeout)
+
+        def done(self):
+            return self._future.done()
+
+        def cancelled(self):
+            return self._future.cancelled()
+
+    monkeypatch.setattr(pb, "submit_with_context",
+                        lambda pool, fn: _Spy(real_submit(pool, fn)))
 
     def slow_taker(symbol, end_date):
         time_mod.sleep(0.1)  # over the patched threshold
@@ -641,8 +696,70 @@ def test_bundle_leg_timeout_reads_module_constant(monkeypatch):
     finally:
         quality.reset_quality()
 
-    assert "TimeoutError" in bundle["taker"]["reason"]
-    assert bundle["taker"]["status"] == pb.STATUS_UNAVAILABLE
+    # The threshold was read on the first wait of every leg…
+    assert waits.count(0.05) == 5
+    # …and the slow leg, once the pool joined, carries what it really returned.
+    assert bundle["taker"] == {"status": pb.STATUS_OK}
+    assert waits.count(None) == 1  # the one re-read, after the join
+
+
+def test_leg_that_fails_after_the_threshold_keeps_its_real_failure(monkeypatch):
+    """No real sleep: a hand-driven pool whose leg is still running when the
+    threshold passes, fails before the join ends."""
+    monkeypatch.setattr(pb, "is_historical_date", lambda d: True)
+    monkeypatch.setattr(pb, "LEG_TIMEOUT_S", 0.05)
+
+    class _Future:
+        def __init__(self, fn):
+            self._fn = fn
+            self._finished = False
+
+        def result(self, timeout=None):
+            if not self._finished:
+                raise TimeoutError()
+            return self._fn()
+
+        def done(self):
+            return self._finished
+
+        def cancelled(self):
+            return False
+
+    class _Pool:
+        def __init__(self, max_workers=None):
+            self.jobs = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            # The join: every leg has now finished or raised.
+            for future, _fn in self.jobs:
+                future._finished = True
+
+    def late_failure(*_args):
+        raise RuntimeError("late failure")
+
+    monkeypatch.setattr(pb, "ThreadPoolExecutor", _Pool)
+    monkeypatch.setattr(
+        pb, "submit_with_context",
+        lambda pool, fn: (pool.jobs.append((_Future(fn), fn)) or pool.jobs[-1][0]),
+    )
+    monkeypatch.setattr(pb, "_fetch_prices",
+                        lambda s, d: {"status": pb.STATUS_OK, "core_complete": True})
+    for name in ("_fetch_open_interest", "_fetch_lsr", "_fetch_taker"):
+        monkeypatch.setattr(pb, name, lambda s, d, _f=late_failure: {"status": pb.STATUS_OK})
+    monkeypatch.setattr(pb, "_fetch_spot_basis", late_failure)
+    monkeypatch.setattr(pb, "_last_close_hint", lambda s, d: None)
+
+    quality.ensure_run_context()
+    try:
+        bundle = pb.fetch_perp_market_bundle("BTCUSDT", "2020-01-10")
+    finally:
+        quality.reset_quality()
+
+    assert bundle["spot_basis"]["status"] == pb.STATUS_UNAVAILABLE
+    assert bundle["spot_basis"]["reason"] == "RuntimeError: late failure"
     assert bundle["prices"]["status"] == pb.STATUS_OK  # under threshold lands
 
 
@@ -788,6 +905,10 @@ def test_adl_unavailable_records_bundle_scoped_sentinel(monkeypatch):
                         lambda s: {"status": pb.STATUS_OK})
     monkeypatch.setattr(pb, "_fetch_depth_bands",
                         lambda s: {"status": pb.STATUS_OK})
+    # Keys present: an ADL outage is only an outage when the endpoint could
+    # have answered (keyless, the leg is capability_absent and records nothing).
+    monkeypatch.setenv("BINANCE_API_KEY", "test-key")
+    monkeypatch.setenv("BINANCE_API_SECRET", "test-secret")
     monkeypatch.setattr(pb, "_fetch_adl",
                         lambda s: {"status": pb.STATUS_UNAVAILABLE,
                                    "reason": "signed request required"})

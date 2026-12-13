@@ -1354,7 +1354,8 @@ def test_r17_run_analysis_post_analysis_prompts(
         expected_prompts.append(
             (
                 "Save path (press Enter for default)",
-                str(Path.cwd() / "reports" / "DEMO_20260310_143005"),
+                # Round-18: the shared reports tree under the run's results_dir
+                str(tmp_path / "results" / "reports" / "DEMO_20260310_143005"),
             )
         )
         expected_saved.append(("saved", _FINAL_STATE, "DEMO", target))

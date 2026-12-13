@@ -42,6 +42,7 @@ from .defillama_vendor import (
 )
 from .errors import (
     NoMarketDataError,
+    SourceWindowUnavailableError,
     VendorNotConfiguredError,
     VendorRateLimitError,
 )
@@ -431,6 +432,11 @@ def route_to_vendor(method: str, *args: Any, _qualifier: str = "", **kwargs: Any
 
     last_no_data: NoMarketDataError | None = None
     first_error: Exception | None = None
+    # The first vendor that answered but cannot look back as far as the
+    # window. Kept apart from ``last_no_data``: a later vendor's plain
+    # "nothing in this window" used to overwrite it, and the verdict below
+    # then read the chain as a core miss (round-18 review).
+    window_miss: SourceWindowUnavailableError | None = None
     for vendor in vendor_chain:
         vendor_impl = VENDOR_METHODS[method][vendor]
         impl_func = vendor_impl[0] if isinstance(vendor_impl, list) else vendor_impl
@@ -454,6 +460,8 @@ def route_to_vendor(method: str, *args: Any, _qualifier: str = "", **kwargs: Any
             continue
         except NoMarketDataError as e:
             last_no_data = e  # No data here; another configured vendor may have it
+            if isinstance(e, SourceWindowUnavailableError) and window_miss is None:
+                window_miss = e
             continue
         except Exception as e:
             # Don't let one vendor's failure crash the call when another can
@@ -487,13 +495,40 @@ def route_to_vendor(method: str, *args: Any, _qualifier: str = "", **kwargs: Any
                 "Returning NO_DATA for %s, but a vendor errored earlier: %s",
                 method, first_error,
             )
+        # Every vendor reported no data. It is a source limit when ANY of them
+        # said the window lies beyond its feed — not only the last one asked:
+        # with the default news chain, yfinance says so for a past date and an
+        # entitled Alpha Vantage then answers an empty feed, which overwrote
+        # the first answer and turned the Monday run back into a core miss.
+        limit_miss = window_miss
+        if limit_miss is None and isinstance(last_no_data, SourceWindowUnavailableError):
+            limit_miss = last_no_data
         sym = last_no_data.symbol
         canonical = last_no_data.canonical
         resolved = "" if canonical == sym else f" (resolved to '{canonical}')"
         # Surface the typed error's detail (e.g. "latest row is 2025-06-11 ...
         # stale") so the agent sees the specific reason — invalid symbol, no
         # coverage, or stale data — not just a generic "unavailable".
-        reason = f" ({last_no_data.detail})" if last_no_data.detail else ""
+        reason = (
+            f" ({limit_miss.detail})" if limit_miss is not None and limit_miss.detail
+            else f" ({last_no_data.detail})" if last_no_data.detail
+            else ""
+        )
+        if limit_miss is not None:
+            # The vendor answered; its feed cannot look back as far as the
+            # window (a latest-N news feed, a past analysis date). Nothing is
+            # broken and a retry cannot help, so this is a source limit, not a
+            # core miss — run_robust must not re-run the analysis over it.
+            quality.record_sentinel(
+                method, quality.KIND_SOURCE_LIMIT,
+                limit_miss.detail or "source cannot cover the requested window",
+                qualifier=_qualifier,
+            )
+            return (
+                f"NO_DATA_AVAILABLE: No usable market data for '{sym}'{resolved} within the "
+                f"requested window{reason}. The source does not look back that far — report "
+                "that this data is unavailable for these dates; do not estimate or fabricate values."
+            )
         # Structured evidence for the run's data_quality block in
         # full_states_log, so a degraded report is machine-distinguishable
         # from a fully-fed one. Optional categories (e.g. sec_ownership for a

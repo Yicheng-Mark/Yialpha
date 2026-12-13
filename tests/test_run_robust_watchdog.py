@@ -169,14 +169,20 @@ class TestStatesRootDotenv(unittest.TestCase):
                     f"anchor must not depend on cwd ({cwd})",
                 )
 
-    def test_exported_relative_value_passes_through_verbatim(self):
-        # An EXPORTED relative value is the operator's own resolution
-        # semantics — the parent must not second-guess it (only .env-derived
-        # values anchor to the project root).
-        env = dict(rr.os.environ)
-        env["YIALPHA_RESULTS_DIR"] = "logs"
-        with mock.patch.dict(rr.os.environ, env, clear=True):
-            self.assertEqual(rr._states_root(), Path("logs"))
+    def test_exported_relative_value_anchors_to_project_root(self):
+        # An EXPORTED relative value used to be taken verbatim and resolved
+        # against the parent's own cwd — but the child resolves it against
+        # ITS cwd, which this parent fixes to the project root. Launched from
+        # another directory (2026-12-13), the parent then read a tree the
+        # child never wrote to and every attempt ended "exit 0 but no new
+        # complete_report.md". Both sources anchor the same way now.
+        for cwd in (str(rr._PROJECT_ROOT), str(Path(rr._PROJECT_ROOT).parent)):
+            env = dict(rr.os.environ)
+            env["YIALPHA_RESULTS_DIR"] = "logs"
+            with mock.patch.dict(rr.os.environ, env, clear=True), \
+                    mock.patch.object(rr.os, "getcwd", return_value=cwd), \
+                    mock.patch("os.getcwd", return_value=cwd):
+                self.assertEqual(rr._states_root(), (rr._PROJECT_ROOT / "logs").resolve())
 
 
 class TestKillTreeReturn(unittest.TestCase):
@@ -468,7 +474,7 @@ class TestMainResilience(unittest.TestCase):
             "--tickers", "AAA", "BBB",
             "--date", "2026-07-01",
             "--workers", "2",
-            "--reports-root", tmp,
+            "--reports-root", os.path.join(tmp, "reports"),
         ]
         buf = io.StringIO()
         with mock.patch.object(rr, "_run_one_ticker", _boom), \

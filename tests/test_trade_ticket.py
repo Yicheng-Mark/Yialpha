@@ -561,6 +561,185 @@ def test_build_ticket_blocked_action_with_normal_regime_refuses(tmp_path):
     assert "熔断器" not in out
 
 
+# --------------------------------------------------------------------------- #
+# framework refusals the ticket used to ignore (2026-12-13)
+# --------------------------------------------------------------------------- #
+
+#: The overlay's ticket section as yialpha/tickets.py::render_ticket_lines
+#: writes it when the gate refused the trade.
+NO_TRADE_BULLETS = (
+    "- **Tradeability**: NO_TRADE (critical_data_missing)\n"
+    "- **Edge vs Cost**: gross 30 bps · cost 24 bps · net 6 bps\n"
+    "- **Ticket** Tba0e3f2e1fb · side LONG · proposed size 8.0%\n"
+)
+
+#: What the real writer puts in decision.md when the price book was missing:
+#: the overlay still says "enter" with a target weight, but has no stop and no
+#: entry reference.
+NO_PRICE_BOOK_OVERLAY = PERP_OVERLAY.replace(
+    "- **Stop Loss**: 62,000.0\n",
+    "- **⚠️ Stop-loss not set**: price/ATR data unavailable; this position has "
+    "no ATR-based stop protection.\n",
+).replace("- **Entry Reference**: 64,000.0\n", "")
+
+DEGRADED_COMPLETE = (
+    "# Trading Analysis Report: BTCUSDT\n\n"
+    "Generated: 2026-12-13 15:44:01\n\n"
+    "## Data Quality\n\n"
+    "⚠ **DEGRADED RUN**: 9 core data categories returned no usable data — the "
+    "analysis decided WITHOUT that data. Weigh the conclusions accordingly.\n\n"
+    "- `get_stock_data` (no_data): no rows between 2026-11-01 and 2026-12-12\n"
+)
+
+
+@pytest.mark.unit
+def test_parse_pm_decision_tradeability_verdict_and_reason():
+    base = "**Rating**: Buy\n\n"
+    out = tt.parse_pm_decision(base + NO_TRADE_BULLETS)
+    assert out["ovl_tradeability"] == "NO_TRADE"
+    assert out["ovl_tradeability_reason"] == "critical_data_missing"
+    out = tt.parse_pm_decision(base + "- **Tradeability**: TRADEABLE (net_edge_above_costs)\n")
+    assert out["ovl_tradeability"] == "TRADEABLE"
+    assert out["ovl_tradeability_reason"] == "net_edge_above_costs"
+    # No reason in parentheses, and a verdict the map does not know yet.
+    out = tt.parse_pm_decision(base + "- **Tradeability**: unevaluated\n")
+    assert out["ovl_tradeability"] == "UNEVALUATED"
+    assert out["ovl_tradeability_reason"] is None
+    out = tt.parse_pm_decision(base + "- **Tradeability**: NO_TRADE (some_future_reason)\n")
+    assert out["ovl_tradeability"] == "NO_TRADE"
+    assert out["ovl_tradeability_reason"] == "some_future_reason"
+    # No bullet at all (older report, or the overlay was not rendered).
+    out = tt.parse_pm_decision(base + PERP_OVERLAY)
+    assert out["ovl_tradeability"] is None
+    assert out["ovl_tradeability_reason"] is None
+
+
+@pytest.mark.unit
+def test_build_ticket_no_trade_verdict_refuses_entry(tmp_path):
+    # The overlay's own verdict is NO_TRADE and it has no stop; the ticket
+    # used to read neither; it synthesised a stop from the trader's ATR text
+    # and printed a full leveraged long. NO_TRADE means the framework refuses
+    # to execute, so the ticket refuses with it.
+    decision = "**Rating**: Buy\n\nThesis.\n\n" + NO_PRICE_BOOK_OVERLAY + NO_TRADE_BULLETS
+    report_dir = _write_report(tmp_path, decision)
+
+    t = tt.build_ticket(report_dir, capital=10_000.0, profile="moderate")
+
+    assert t["direction"] == "long"
+    assert t["entry"] == pytest.approx(64_200.0)
+    assert t["tradeability"] == "NO_TRADE"
+    assert t["tradeability_reason"] == "critical_data_missing"
+    assert t["blocked_by_tradeability"] is True
+    assert t["blocked_by_breaker"] is False
+    assert t["status"] == "no_trade_tradeability"
+    assert "leverage" not in t and "notional" not in t
+    out = tt.render_ticket(t)
+    assert "框架判定不可交易" in out
+    assert "NO_TRADE" in out
+    assert "关键数据缺失" in out
+    assert "爆仓价" not in out
+
+    # The same overlay WITHOUT the verdict line is not refused on this ground:
+    # the verdict is what blocks, nothing else about the report changed.
+    plain = _write_report(
+        tmp_path, "**Rating**: Buy\n\nThesis.\n\n" + NO_PRICE_BOOK_OVERLAY,
+        name="BTCUSDT_20260919_120001",
+    )
+    assert tt.build_ticket(plain, capital=10_000.0, profile="moderate")["status"] == "ok"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("verdict", ["TRADEABLE (net_edge_above_costs)", "UNEVALUATED"])
+def test_build_ticket_tradeable_or_unevaluated_does_not_block(tmp_path, verdict):
+    # UNEVALUATED is "the gate could not form an opinion", not a soft NO.
+    decision = "**Rating**: Buy\n\nThesis.\n\n" + PERP_OVERLAY + (
+        f"- **Tradeability**: {verdict}\n"
+    )
+    report_dir = _write_report(tmp_path, decision)
+
+    t = tt.build_ticket(report_dir, capital=10_000.0, profile="moderate")
+
+    assert t["status"] == "ok"
+    assert t["blocked_by_tradeability"] is False
+    assert t["tradeability"] == verdict.split()[0]
+    assert tt.render_ticket(t).count(f"`{verdict.split()[0]}`") == 1
+
+
+@pytest.mark.unit
+def test_build_ticket_degraded_run_refuses_unless_allowed(tmp_path):
+    # The run decided without nine core data categories (complete_report.md
+    # carries the banner). Leveraged levels derived from that rating present
+    # missing data as precision; refused unless the user opts in.
+    report_dir = _write_report(tmp_path, "**Rating**: Buy\n\nThesis.\n\n" + PERP_OVERLAY)
+    (report_dir / "complete_report.md").write_text(DEGRADED_COMPLETE, encoding="utf-8")
+
+    t = tt.build_ticket(report_dir, capital=10_000.0, profile="moderate")
+
+    assert t["run_quality"] == {"degraded": True, "core_sentinel_count": 9}
+    assert t["blocked_by_degraded"] is True
+    assert t["status"] == "no_trade_degraded"
+    assert "leverage" not in t and "notional" not in t
+    out = tt.render_ticket(t)
+    assert "报告是降级运行" in out
+    assert "**9**" in out
+    assert "--allow-degraded" in out
+    assert "爆仓价(估)" not in out  # no levels block on a refused ticket
+
+    allowed = tt.build_ticket(report_dir, capital=10_000.0, profile="moderate",
+                              allow_degraded=True)
+    assert allowed["status"] == "ok"
+    assert allowed["blocked_by_degraded"] is False
+    assert allowed["run_quality"]["degraded"] is True  # still disclosed
+    out = tt.render_ticket(allowed)
+    assert "降级运行" in out
+    assert "9 个核心数据类目" in out
+    assert "爆仓价(估)" in out
+
+
+@pytest.mark.unit
+def test_read_run_quality_counts_only_the_core_banner(tmp_path):
+    # No complete_report.md (in-progress or hand-assembled report): not degraded.
+    report_dir = _write_report(tmp_path, "**Rating**: Buy\n")
+    assert tt.read_run_quality(report_dir) == {"degraded": False, "core_sentinel_count": 0}
+    # Optional enrichments and stale cache serves are notes, not the banner.
+    (report_dir / "complete_report.md").write_text(
+        "## Data Quality\n\n"
+        "Note: 3 optional enrichment categories unavailable (analysis proceeded "
+        "without it).\n\n"
+        "⚠ 2 data requests served STALE cache after a vendor failure.\n",
+        encoding="utf-8",
+    )
+    assert tt.read_run_quality(report_dir) == {"degraded": False, "core_sentinel_count": 0}
+    (report_dir / "complete_report.md").write_text(DEGRADED_COMPLETE, encoding="utf-8")
+    assert tt.read_run_quality(report_dir) == {"degraded": True, "core_sentinel_count": 9}
+    # Singular form of the banner.
+    (report_dir / "complete_report.md").write_text(DEGRADED_COMPLETE.replace(
+        "9 core data categories", "1 core data category"), encoding="utf-8")
+    assert tt.read_run_quality(report_dir) == {"degraded": True, "core_sentinel_count": 1}
+
+
+@pytest.mark.unit
+def test_build_ticket_refusal_precedence_breaker_then_hold(tmp_path):
+    # The breaker keeps its own status and wording when both apply...
+    decision = "**Rating**: Buy\n\n" + PERP_OVERLAY.replace(
+        "- **Drawdown Regime**: normal", "- **Drawdown Regime**: no_new"
+    ) + NO_TRADE_BULLETS
+    report_dir = _write_report(tmp_path, decision)
+    (report_dir / "complete_report.md").write_text(DEGRADED_COMPLETE, encoding="utf-8")
+    t = tt.build_ticket(report_dir, capital=10_000.0, profile="moderate")
+    assert t["status"] == "no_trade_breaker"
+    assert "熔断器" in tt.render_ticket(t)
+    # ...and a Hold rating stays the plainer verdict (NO_TRADE for a Hold is
+    # the gate restating the rating).
+    decision = "**Rating**: Hold\n\n" + PERP_OVERLAY + (
+        "- **Tradeability**: NO_TRADE (hold_rating_no_directional_trade)\n"
+    )
+    report_dir = _write_report(tmp_path, decision, name="BTCUSDT_20260919_120002")
+    t = tt.build_ticket(report_dir, capital=10_000.0, profile="moderate")
+    assert t["status"] == "no_trade_hold"
+    assert t["blocked_by_tradeability"] is True
+
+
 @pytest.mark.unit
 def test_build_ticket_missing_levels_reports_missing_status(tmp_path):
     decision = "**Rating**: Sell\n\nNo overlay, no numeric levels.\n"

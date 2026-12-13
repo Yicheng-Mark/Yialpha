@@ -141,6 +141,33 @@ _guard = threading.Lock()
 _DEFAULT_WEIGHT_LIMITS: dict[str, int] = {"fapi": 2400, "spot": 6000}
 
 
+def _resolve_weight_limit(product: str) -> int:
+    """The per-minute weight ceiling for ``product``.
+
+    An explicit ``binance_weight_threshold`` overrides both product defaults;
+    unset, blank or ``0`` keeps the documented default. A value that is not a
+    positive integer warns once and keeps the default too (2026-12-13): a
+    negative number used to reach ``max(1, …)`` as a ceiling of 1, so the
+    limiter backed off on any observed weight at all, and a non-number raised
+    out of the first Binance call.
+    """
+    default = _DEFAULT_WEIGHT_LIMITS.get(product, 2400)
+    configured = get_config().get("binance_weight_threshold")
+    if not configured:
+        return default
+    try:
+        limit = int(configured)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        logger.warning(
+            "Invalid binance_weight_threshold=%r (must be a positive whole "
+            "number); using the %s default of %d", configured, product, default,
+        )
+        return default
+    return limit
+
+
 def get_binance_weight_limiter(product: str = "fapi") -> BinanceWeightLimiter:
     """Return the process-wide limiter for ``product``, creating it once.
 
@@ -155,12 +182,7 @@ def get_binance_weight_limiter(product: str = "fapi") -> BinanceWeightLimiter:
     with _guard:
         lim = _limiters.get(product)
         if lim is None:
-            configured = get_config().get("binance_weight_threshold")
-            limit = (
-                int(configured) if configured
-                else _DEFAULT_WEIGHT_LIMITS.get(product, 2400)
-            )
-            lim = BinanceWeightLimiter(limit)
+            lim = BinanceWeightLimiter(_resolve_weight_limit(product))
             _limiters[product] = lim
         return lim
 
